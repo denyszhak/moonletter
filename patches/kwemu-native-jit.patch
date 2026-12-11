@@ -1,0 +1,2253 @@
+--- /dev/null
++++ b/src/a64/njit/asm.zig
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! A64 encoders for the native JIT (host = AArch64). 64-bit forms unless
++//! named otherwise; register numbers 0..31 (31 = XZR or SP by encoding).
++
++pub const R = u5;
++pub const xzr: R = 31;
++
++inline fn u(v: anytype) u32 {
++    return @intCast(v);
++}
++
++pub fn movz(d: R, imm16: u16, hw: u2) u32 {
++    return 0xD280_0000 | (u(hw) << 21) | (u(imm16) << 5) | u(d);
++}
++pub fn movn(d: R, imm16: u16, hw: u2) u32 {
++    return 0x9280_0000 | (u(hw) << 21) | (u(imm16) << 5) | u(d);
++}
++pub fn movk(d: R, imm16: u16, hw: u2) u32 {
++    return 0xF280_0000 | (u(hw) << 21) | (u(imm16) << 5) | u(d);
++}
++/// ORR (shifted register); sh: 0 LSL, 1 LSR, 2 ASR, 3 ROR.
++pub fn orr(d: R, n: R, m: R, sh: u2, amt: u6) u32 {
++    return 0xAA00_0000 | (u(sh) << 22) | (u(m) << 16) | (u(amt) << 10) | (u(n) << 5) | u(d);
++}
++pub fn mov(d: R, m: R) u32 {
++    return orr(d, xzr, m, 0, 0);
++}
++pub fn movW(d: R, m: R) u32 {
++    return 0x2A00_03E0 | (u(m) << 16) | u(d);
++}
++pub fn eor(d: R, n: R, m: R, sh: u2, amt: u6) u32 {
++    return 0xCA00_0000 | (u(sh) << 22) | (u(m) << 16) | (u(amt) << 10) | (u(n) << 5) | u(d);
++}
++pub fn add(d: R, n: R, m: R, sh: u2, amt: u6) u32 {
++    return 0x8B00_0000 | (u(sh) << 22) | (u(m) << 16) | (u(amt) << 10) | (u(n) << 5) | u(d);
++}
++/// ADD (extended register): option 010 UXTW, 110 SXTW, 011 UXTX; amt 0..4.
++pub fn addExt(d: R, n: R, m: R, option: u3, amt: u3) u32 {
++    return 0x8B20_0000 | (u(m) << 16) | (u(option) << 13) | (u(amt) << 10) | (u(n) << 5) | u(d);
++}
++pub fn addImm(d: R, n: R, imm12: u12, lsl12: bool) u32 {
++    return 0x9100_0000 | (u(@intFromBool(lsl12)) << 22) | (u(imm12) << 10) | (u(n) << 5) | u(d);
++}
++pub fn subImm(d: R, n: R, imm12: u12, lsl12: bool) u32 {
++    return 0xD100_0000 | (u(@intFromBool(lsl12)) << 22) | (u(imm12) << 10) | (u(n) << 5) | u(d);
++}
++pub fn ubfx(d: R, n: R, lsb: u6, width: u7) u32 {
++    const imms: u32 = u(lsb) + u(width) - 1;
++    return 0xD340_0000 | (u(lsb) << 16) | (imms << 10) | (u(n) << 5) | u(d);
++}
++pub fn ldrX(t: R, n: R, off: u32) u32 {
++    return 0xF940_0000 | ((off >> 3) << 10) | (u(n) << 5) | u(t);
++}
++pub fn strX(t: R, n: R, off: u32) u32 {
++    return 0xF900_0000 | ((off >> 3) << 10) | (u(n) << 5) | u(t);
++}
++pub fn ldrW(t: R, n: R, off: u32) u32 {
++    return 0xB940_0000 | ((off >> 2) << 10) | (u(n) << 5) | u(t);
++}
++pub fn strW(t: R, n: R, off: u32) u32 {
++    return 0xB900_0000 | ((off >> 2) << 10) | (u(n) << 5) | u(t);
++}
++/// LDR/STR (register offset, LSL #0): size 0..3 = 8..64 bits; opc 0 store,
++/// 1 load (zero-extend), 2 load signed to X, 3 load signed to W.
++pub fn ldstReg(size: u2, opc: u2, t: R, n: R, m: R) u32 {
++    return (u(size) << 30) | 0x3820_6800 | (u(opc) << 22) | (u(m) << 16) | (u(n) << 5) | u(t);
++}
++/// LDP/STP, signed offset 0: base = 0x29400000 LDP W, 0x69400000 LDPSW,
++/// 0xA9400000 LDP X, 0x29000000 STP W, 0xA9000000 STP X.
++pub fn pair0(base: u32, t: R, t2: R, n: R) u32 {
++    return base | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++pub fn stpPre(t: R, t2: R, n: R, off: i32) u32 {
++    const imm7: u32 = @as(u32, @bitCast(@divExact(off, 8))) & 0x7f;
++    return 0xA980_0000 | (imm7 << 15) | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++pub fn stpOff(t: R, t2: R, n: R, off: i32) u32 {
++    const imm7: u32 = @as(u32, @bitCast(@divExact(off, 8))) & 0x7f;
++    return 0xA900_0000 | (imm7 << 15) | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++pub fn ldpOff(t: R, t2: R, n: R, off: i32) u32 {
++    const imm7: u32 = @as(u32, @bitCast(@divExact(off, 8))) & 0x7f;
++    return 0xA940_0000 | (imm7 << 15) | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++pub fn ldpPost(t: R, t2: R, n: R, off: i32) u32 {
++    const imm7: u32 = @as(u32, @bitCast(@divExact(off, 8))) & 0x7f;
++    return 0xA8C0_0000 | (imm7 << 15) | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++/// Branches, offset 0 (patched later).
++pub fn b0() u32 {
++    return 0x1400_0000;
++}
++pub fn bcond0(cond: u4) u32 {
++    return 0x5400_0000 | u(cond);
++}
++pub fn cbnz0(t: R) u32 {
++    return 0xB500_0000 | u(t);
++}
++pub fn cbz0(t: R) u32 {
++    return 0xB400_0000 | u(t);
++}
++pub fn cbnzW0(t: R) u32 {
++    return 0x3500_0000 | u(t);
++}
++pub fn tbnz0(t: R, bitno: u6) u32 {
++    return 0x3700_0000 | ((u(bitno) >> 5) << 31) | ((u(bitno) & 31) << 19) | u(t);
++}
++pub const ret: u32 = 0xD65F_03C0;
++pub fn blr(n: R) u32 {
++    return 0xD63F_0000 | (u(n) << 5);
++}
++pub fn mrsNzcv(t: R) u32 {
++    return 0xD53B_4200 | u(t);
++}
++pub fn msrNzcv(t: R) u32 {
++    return 0xD51B_4200 | u(t);
++}
++
++/// Patch the offset of a branch at word `at` to reach word `to`.
++pub fn patch(w: u32, at: usize, to: usize) u32 {
++    const d: i64 = @as(i64, @intCast(to)) - @as(i64, @intCast(at));
++    const du: u32 = @bitCast(@as(i32, @intCast(d)));
++    if (w & 0x7C00_0000 == 0x1400_0000) return (w & 0xFC00_0000) | (du & 0x03FF_FFFF); // B, BL
++    if (w & 0x7E00_0000 == 0x3600_0000) { // TBZ, TBNZ
++        @import("std").debug.assert(d >= -(1 << 13) and d < (1 << 13));
++        return (w & 0xFFF8_001F) | ((du & 0x3FFF) << 5);
++    }
++    @import("std").debug.assert(d >= -(1 << 18) and d < (1 << 18));
++    return (w & 0xFF00_001F) | ((du & 0x7FFFF) << 5); // B.cond, CBZ, CBNZ
++}
++
++// ---- FP / SIMD -------------------------------------------------------------------
++
++/// LDR/STR Qt, [Xn, #off] (unsigned offset, multiple of 16).
++pub fn ldrQ(t: R, n: R, off: u32) u32 {
++    return 0x3DC0_0000 | ((off >> 4) << 10) | (u(n) << 5) | u(t);
++}
++pub fn strQ(t: R, n: R, off: u32) u32 {
++    return 0x3D80_0000 | ((off >> 4) << 10) | (u(n) << 5) | u(t);
++}
++/// LDR B/H/S/D/Q (register offset): size 0..3 for B..D (opc 01), or Q (size 0, opc 11).
++pub fn ldrVReg(log2: u3, t: R, n: R, m: R) u32 {
++    if (log2 == 4) return 0x3CE0_6800 | (u(m) << 16) | (u(n) << 5) | u(t);
++    return (@as(u32, log2) << 30) | 0x3C60_6800 | (u(m) << 16) | (u(n) << 5) | u(t);
++}
++pub fn strQReg(t: R, n: R, m: R) u32 {
++    return 0x3CA0_6800 | (u(m) << 16) | (u(n) << 5) | u(t);
++}
++/// LDP/STP Q, signed offset 0.
++pub fn ldpQ0(t: R, t2: R, n: R) u32 {
++    return 0xAD40_0000 | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++pub fn stpQ0(t: R, t2: R, n: R) u32 {
++    return 0xAD00_0000 | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++/// STP/LDP Dt, Dt2, [Xn, #off] (signed offset, multiple of 8).
++pub fn stpD(t: R, t2: R, n: R, off: i32) u32 {
++    const imm7: u32 = @as(u32, @bitCast(@divExact(off, 8))) & 0x7f;
++    return 0x6D00_0000 | (imm7 << 15) | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++pub fn ldpD(t: R, t2: R, n: R, off: i32) u32 {
++    const imm7: u32 = @as(u32, @bitCast(@divExact(off, 8))) & 0x7f;
++    return 0x6D40_0000 | (imm7 << 15) | (u(t2) << 10) | (u(n) << 5) | u(t);
++}
++/// FMOV Xd, Dn.
++pub fn fmovXD(d: R, n: R) u32 {
++    return 0x9E66_0000 | (u(n) << 5) | u(d);
++}
++pub fn orrW(d: R, n: R, m: R) u32 {
++    return 0x2A00_0000 | (u(m) << 16) | (u(n) << 5) | u(d);
++}
++pub fn mrsFpsr(t: R) u32 {
++    return 0xD53B_4420 | u(t);
++}
++pub fn msrFpsr(t: R) u32 {
++    return 0xD51B_4420 | u(t);
++}
++pub fn cbzW0(t: R) u32 {
++    return 0x3400_0000 | u(t);
++}
++
++pub fn sub(d: R, n: R, m: R) u32 {
++    return 0xCB00_0000 | (u(m) << 16) | (u(n) << 5) | u(d);
++}
++pub fn ldrhImm(t: R, n: R, off: u32) u32 {
++    return 0x7940_0000 | ((off >> 1) << 10) | (u(n) << 5) | u(t);
++}
++/// LDUR Wt, [Xn, #imm9].
++pub fn ldurW(t: R, n: R, imm9: i32) u32 {
++    return 0xB840_0000 | ((@as(u32, @bitCast(imm9)) & 0x1ff) << 12) | (u(n) << 5) | u(t);
++}
++pub fn brReg(n: R) u32 {
++    return 0xD61F_0000 | (u(n) << 5);
++}
+--- /dev/null
++++ b/src/a64/njit/njit.zig
+@@ -0,0 +1,1746 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! Native JIT (njit): translates kwemu's decoded blocks (ops.zig) of guest
++//! A64 code into host A64 machine code, for an AArch64 host. New code, not
++//! part of upstream kwemu; it plugs into tier.run next to the wasm JIT's
++//! hook and keeps that tier's contract exactly:
++//!
++//!   f(x, cpu, irqp, jl, tlb_r) -> (jl_left << 8) | code
++//!     code 0..63   handed back before op k (not executed), registers in x;
++//!     code 64      done: the terminator retired, pc in x[32];
++//!     code 128 + k side exit at op k (or a stop after a generic op k),
++//!                  pc in x[32].
++//!
++//! `run` charges the block in full before the call; jl is the budget for
++//! extra self-loop passes. So instruction counts (and with them virtual
++//! time and preemption points) are the interpreter's, to the instruction.
++//!
++//! Translation: guest registers used by the block live in host registers
++//! (loaded at entry, written back at the exits); guest NZCV lives in host
++//! NZCV, and the glue code never sets flags (cbz/tbnz/eor only). Integer
++//! data-processing ops are the guest's own words with their register
++//! fields renamed (the host executes the identical instruction, so results
++//! and flags are the architecture's). Loads and stores inline kwemu's data
++//! TLB fast path (same tag check as Cpu.readFast/writeFast); a miss refills
++//! the entry or hands the op back to the interpreter, which takes the slow
++//! path (faults, stores into decoded code, straddles). Every other op (FP
++//! and SIMD forms not translated, atomics, system) calls opexec.jitGeneric
++//! on its raw word, which runs kwemu's reference interpreter on it;
++//! consecutive such ops share one write-back and reload.
++
++const std = @import("std");
++const assert = std.debug.assert;
++const builtin = @import("builtin");
++const kwemu = @import("../../emu/kwemu.zig");
++const common = @import("../common.zig");
++const decode = @import("../decode.zig");
++const ops = @import("../ops.zig");
++const opexec = @import("../opexec.zig");
++const st = @import("state.zig");
++const A = @import("asm.zig");
++const Cpu = kwemu.Cpu;
++const Block = kwemu.Block;
++const Op = ops.Op;
++const H = ops.H;
++
++pub const enabled = st.enabled and builtin.cpu.arch == .aarch64;
++
++pub var on: bool = false;
++pub var threshold: u32 = 32;
++
++pub const Stats = extern struct {
++    compiles: u64 = 0,
++    fails: u64 = 0,
++    truncated: u64 = 0,
++    flushes: u64 = 0,
++    entries: u64 = 0,
++    handbacks: u64 = 0,
++    code_bytes: u64 = 0,
++    native_ops: u64 = 0,
++    helper_ops: u64 = 0,
++    guest_insns: u64 = 0,
++    fills: u64 = 0,
++};
++pub var stats: Stats = .{};
++
++const code_done: u32 = 64;
++const code_side: u32 = 128;
++
++// Host register roles (callee-saved, so they survive the helper calls).
++const reg_x: A.R = 19; // &regs.x
++const reg_cpu: A.R = 20;
++const reg_tlb_read: A.R = 21; // &cpu.priv.tlb_r[0]
++const reg_tlb_write: A.R = 22; // &cpu.priv.tlb_w[0] (= reg_tlb_read + 16 KiB)
++const reg_irq: A.R = 23;
++const reg_budget: A.R = 24; // jl
++// Temporaries, named for their roles in the data-TLB fast path. At the
++// exits tmp_va carries the pc and tmp_entry the code; tmp_last carries an
++// indirect branch's target.
++const tmp_va: A.R = 16;
++const tmp_entry: A.R = 17;
++const tmp_tag: A.R = 13;
++const tmp_add: A.R = 14;
++const tmp_last: A.R = 15;
++/// Host registers for guest registers.
++const pool = [_]A.R{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 25, 26, 27, 28, 29, 30 };
++
++comptime {
++    const roles = [_]A.R{
++        reg_x,  reg_cpu,   reg_tlb_read, reg_tlb_write, reg_irq,  reg_budget,
++        tmp_va, tmp_entry, tmp_tag,      tmp_add,       tmp_last,
++    };
++    for (pool, 0..) |register, index| {
++        // Apple reserves x18 for the platform; x31 is SP or XZR.
++        assert(register != 18 and register < 31);
++        for (roles) |role| assert(register != role);
++        for (pool[0..index]) |earlier| assert(register != earlier);
++    }
++    for (roles) |role| assert(role != 18 and role < 31);
++}
++
++const off_pc: u32 = 8 * @as(u32, ops.zr);
++const off_nzcv: u32 = 8 * @as(u32, ops.nzcv_slot);
++const off_tpidr: u32 = 8 * @as(u32, ops.tpidr_slot);
++const off_fpcr: u32 = off_nzcv + 4;
++const off_fpsr: u32 = off_nzcv + 8;
++const off_v: u32 = 8 * @as(u32, ops.v0_slot);
++
++comptime {
++    if (enabled) {
++        const Private = @FieldType(Cpu, "priv");
++        assert(@offsetOf(Private, "tlb_w") - @offsetOf(Private, "tlb_r") == 16384);
++    }
++}
++
++// ---- code cache -------------------------------------------------------------------
++
++const cache_words: usize = (256 << 20) / 4;
++var cache: ?[*]u32 = null;
++var used_words: usize = 0;
++/// The IRQ flag compiled code reads when the Cpu has none.
++var no_irq: u32 = 0;
++
++extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
++extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
++
++fn cacheInit() bool {
++    if (cache != null) return true;
++    const code = std.c.mmap(
++        null,
++        cache_words * 4,
++        .{ .READ = true, .WRITE = true, .EXEC = true },
++        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true },
++        -1,
++        0,
++    );
++    if (@intFromPtr(code) == std.math.maxInt(usize)) return false;
++    const cell_memory = std.c.mmap(
++        null,
++        max_cells * @sizeOf(Cell),
++        .{ .READ = true, .WRITE = true },
++        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
++        -1,
++        0,
++    );
++    if (@intFromPtr(cell_memory) == std.math.maxInt(usize)) return false;
++    cache = @ptrCast(@alignCast(code));
++    cells = @ptrCast(@alignCast(cell_memory));
++    return true;
++}
++
++// ---- chaining ---------------------------------------------------------------------
++//
++// An exit towards a known pc (a direct branch, a side exit, the fall-through)
++// or the last target of an indirect branch has a cell: the block that ran
++// next last time and the code it had then. The exit continues in that
++// block's code when `run` would have entered it next: the block is still
++// the valid decode of its pc (pc, code and its exec-TLB generation, as
++// Cpu.lookupIn checks), no interrupt is pending, and the budget covers it
++// (charged in full, as `run` does). Otherwise it returns, and `run` links
++// the cell to the block it looks up next (`link`). `cur_block` names the
++// block the returned code refers to.
++
++const Cell = extern struct { block: u64, code: u64 };
++/// Between blocks `run` also checks other CPUs' code changes (epochCheck)
++/// when several CPUs share memory: chaining is single-CPU only.
++const chaining = !common.smp;
++const max_cells: usize = 1 << 20;
++var cells: [*]Cell = undefined;
++var cells_used: usize = 0;
++pub var cur_block: *Block = undefined;
++pub var last_cell: ?*Cell = null;
++
++pub inline fn link(block: *Block) void {
++    if (last_cell) |cell| {
++        last_cell = null;
++        assert(cellIndex(cell) < cells_used);
++        if (block.nx.code != 0) {
++            assert(codeInstalled(block.nx.code));
++            cell.* = .{ .block = @intFromPtr(block), .code = block.nx.code };
++        }
++    }
++}
++
++fn cellIndex(cell: *const Cell) usize {
++    const offset = @intFromPtr(cell) - @intFromPtr(cells);
++    assert(offset % @sizeOf(Cell) == 0);
++    return offset / @sizeOf(Cell);
++}
++
++/// Whether `code` (a Block's nx.code: word offset + 2) names code below
++/// the cache's high-water mark.
++fn codeInstalled(code: u64) bool {
++    return code >= 2 and code - 1 < used_words;
++}
++
++/// Whether `block` is one of `cpu`'s block slots: compiled code only ever
++/// continues in, and returns, blocks that exist.
++fn isBlockOf(cpu: *const Cpu, block: *const Block) bool {
++    const first = @intFromPtr(&cpu.priv.blocks[0]);
++    const address = @intFromPtr(block);
++    if (address < first or address >= first + @sizeOf(@TypeOf(cpu.priv.blocks))) return false;
++    return (address - first) % @sizeOf(Block) == 0;
++}
++
++const off_block_pc: u32 = @offsetOf(Block, "pc");
++const off_block_tgen: u32 = @offsetOf(Block, "tgen");
++const off_block_ninsn: u32 = @offsetOf(Block, "ninsn");
++const off_block_code: u32 = @offsetOf(Block, "nx") + @offsetOf(st.BlockState, "code");
++const off_tlb_x: u32 = @offsetOf(Cpu, "priv") + @offsetOf(@FieldType(Cpu, "priv"), "tlb_x");
++
++/// Forget all code and cells and zero the counters, for a new Cpu: cells
++/// name blocks of the Cpu that ran before (the tests run many).
++pub fn reset() void {
++    if (cache != null) @memset(cells[0..cells_used], std.mem.zeroes(Cell));
++    used_words = 0;
++    cells_used = 0;
++    last_cell = null;
++    stats = .{};
++}
++
++/// Forget every block's code (the cache is full).
++fn flushAll(cpu: *Cpu) void {
++    for (&cpu.priv.blocks) |*block| {
++        block.nx.code = 0;
++        if (block.nx.hits != st.never) block.nx.hits = 0;
++    }
++    used_words = 0;
++    @memset(cells[0..cells_used], std.mem.zeroes(Cell));
++    cells_used = 0;
++    last_cell = null;
++    stats.flushes += 1;
++}
++
++fn install(words: []const u32) u32 {
++    assert(words.len > 0);
++    assert(words.len <= max_words);
++    // compileBlock made room: a flush here would orphan the cells its exits took.
++    assert(used_words + words.len <= cache_words);
++    const code = cache.?;
++    const at = used_words;
++    pthread_jit_write_protect_np(0);
++    @memcpy(code[at..][0..words.len], words);
++    pthread_jit_write_protect_np(1);
++    sys_icache_invalidate(@ptrCast(code + at), words.len * 4);
++    used_words = (at + words.len + 3) & ~@as(usize, 3);
++    stats.code_bytes += words.len * 4;
++    return @intCast(at);
++}
++
++// ---- tier hooks (tier.run) --------------------------------------------------------
++
++pub const Fn = *const fn (x: u64, cpu: u64, irqp: u64, jl: u64, tlb: u64) callconv(.c) u64;
++
++/// Whether `block` has native code (compiling it now if it reached the
++/// threshold). Counts one pass.
++pub inline fn ready(cpu: *Cpu, block: *Block) bool {
++    if (block.nx.code != 0) return true;
++    if (block.nx.hits == st.never) return false;
++    block.nx.hits += 1;
++    if (block.nx.hits < threshold) return false;
++    return compileBlock(cpu, block);
++}
++
++/// Budget for further self-loop passes in the interpreter for a block not
++/// compiled yet: up to its threshold, so its next pass compiles it.
++pub inline fn cap(block: *const Block, left: u64) u64 {
++    if (block.nx.hits == st.never or block.nx.hits >= threshold) return left;
++    return @min(left, threshold - block.nx.hits);
++}
++
++pub inline fn loopDone(block: *Block, passes: u64) void {
++    if (block.nx.hits == st.never or block.nx.code != 0) return;
++    block.nx.hits = @intCast(@min(@as(u64, block.nx.hits) + passes, threshold));
++}
++
++pub inline fn enter(cpu: *Cpu, block: *const Block, x: [*]u64, jl: u64) u64 {
++    assert(codeInstalled(block.nx.code));
++    assert(isBlockOf(cpu, block));
++    const f: Fn = @ptrCast(cache.? + (block.nx.code - 1));
++    const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&no_irq);
++    stats.entries += 1;
++    cur_block = @constCast(block);
++    const result = f(@intFromPtr(x), @intFromPtr(cpu), irqp, jl, @intFromPtr(&cpu.priv.tlb_r));
++    // A side exit that chains refunds the rest of its block, so the budget
++    // can come back above jl, but never above jl and what run charged.
++    assert(result >> 8 < jl + block.ninsn);
++    assert(isBlockOf(cpu, cur_block));
++    return result;
++}
++
++/// Refills the data TLB for an access of `request & 0xff` bytes at `va`, a
++/// store if bit 8 is set: 0 if the access can now take the fast path.
++fn fillTlb(cpu: *Cpu, va: u64, request: u64) callconv(.c) u64 {
++    // One to 64 bytes: LD4/ST4 of four Q registers is the largest, and
++    // LD3/ST3 move 24 or 48.
++    const bytes = request & 0xff;
++    assert(bytes > 0);
++    assert(bytes <= 64);
++    assert(request >> 9 == 0);
++    stats.fills += 1;
++    return if (cpu.njitFill(va, bytes, request & 0x100 != 0)) 0 else 1;
++}
++
++pub inline fn handedBack(cpu: *Cpu, block: *const Block, k: u32, x: [*]u64) void {
++    stats.handbacks += 1;
++    if (count_helpers) countHandback(cpu, block, k, x);
++}
++
++// ---- hand-back diagnostics (-jit-count) -------------------------------------------
++
++const Tally = struct { key: u64 = 0, n: u64 = 0 };
++var handback_words: [4096]Tally = @splat(.{});
++var handback_pages: [4096]Tally = @splat(.{});
++var handbacks_by_kind: [256]u64 = @splat(0);
++var handback_tlb_hits: u64 = 0;
++
++/// Counts `key` in an open-addressing table; a key that finds no slot in
++/// 64 probes is dropped.
++fn tally(table: []Tally, key: u64) void {
++    var i: usize = @intCast((key *% 0x9E3779B97F4A7C15) >> 52);
++    var probes: usize = 0;
++    while (probes < 64) : ({
++        i = (i + 1) & (table.len - 1);
++        probes += 1;
++    }) {
++        if (table[i].n == 0) table[i].key = key;
++        if (table[i].key == key) {
++            table[i].n += 1;
++            return;
++        }
++    }
++}
++
++fn printTop(name: []const u8, table: []Tally) void {
++    std.mem.sort(Tally, table, {}, struct {
++        fn greater(_: void, a: Tally, b: Tally) bool {
++            return a.n > b.n;
++        }
++    }.greater);
++    std.debug.print("njit {s}:", .{name});
++    for (table[0..16]) |entry| {
++        if (entry.n == 0) break;
++        std.debug.print(" {x}={d}", .{ entry.key, entry.n });
++    }
++    std.debug.print("\n", .{});
++}
++
++noinline fn countHandback(cpu: *Cpu, block: *const Block, k: u32, x: [*]u64) void {
++    const o = cpu.opArena(Op)[cpu.opIndex(block.op) + k];
++    handbacks_by_kind[@intFromEnum(o.h)] += 1;
++    if (o.h == .generic or o.h == .mov) {
++        const words: [*]const u32 = @ptrCast(cpu.opArena(Op) + cpu.opIndex(block.op) + block.n);
++        tally(&handback_words, words[k]);
++    }
++    if (o.h == .ldr64_i) {
++        const va = x[o.b] +% o.imm;
++        tally(&handback_pages, va >> 12);
++        const entry = cpu.priv.tlb_r[(va >> 12) & 1023];
++        if (entry.tag == va >> 12) handback_tlb_hits += 1;
++    }
++}
++
++/// -jit-count: hand-backs by op kind, to stderr.
++export fn kw_njit_report() void {
++    var kinds: [256]u8 = undefined;
++    for (&kinds, 0..) |*kind, i| kind.* = @intCast(i);
++    std.mem.sort(u8, &kinds, {}, struct {
++        fn greater(_: void, a: u8, b: u8) bool {
++            return handbacks_by_kind[a] > handbacks_by_kind[b];
++        }
++    }.greater);
++    std.debug.print("njit handbacks by kind:", .{});
++    for (kinds[0..20]) |kind| {
++        if (handbacks_by_kind[kind] == 0) break;
++        const h: H = @enumFromInt(kind);
++        std.debug.print(" {s}={d}", .{ @tagName(h), handbacks_by_kind[kind] });
++    }
++    std.debug.print(" (ldr64_i whose TLB entry hit: {d})\n", .{handback_tlb_hits});
++    printTop("handback words", &handback_words);
++    printTop("ldr64_i handback pages", &handback_pages);
++}
++
++noinline fn compileBlock(cpu: *Cpu, block: *Block) bool {
++    if (!cacheInit()) return false;
++    // Room for the largest translation and its cells, so install never
++    // flushes after cells were handed out.
++    const cells_full = cells_used + cells_per_block_max > max_cells;
++    if (cells_full or used_words + max_words > cache_words) flushAll(cpu);
++    var emitter: Emitter = .{};
++    if (!emitter.translate(cpu, block)) {
++        block.nx.hits = st.never;
++        stats.fails += 1;
++        return false;
++    }
++    assert(emitter.cells_taken <= cells_per_block_max);
++    const offset = install(staging[0..emitter.word_count]);
++    cells_used += emitter.cells_taken;
++    // Its ops must outlive arena resets: hand-backs interpret them (as the
++    // wasm JIT's compiled blocks, jitcore.zig).
++    cpu.tenure(block, block.n + (@as(u32, block.ninsn) + 3) / 4);
++    // nx.code - 1 is the code's first word, after the header; 0 means none.
++    block.nx.code = offset + 2;
++    stats.compiles += 1;
++    stats.guest_insns += block.ninsn;
++    return true;
++}
++
++// ---- C ABI (host control) ---------------------------------------------------------
++
++/// Helper words by execution count (kw_njit_config bit 1; diagnostics).
++var count_helpers = false;
++/// Ablation switches (kw_njit_config bits 2..4 turn them off): native
++/// FP/AdvSIMD, block chaining, data-TLB refill without a hand-back.
++var fp_on = true;
++var chain_on = true;
++var fill_on = true;
++const helper_slots = 1 << 16;
++var helper_words: [helper_slots]u32 = @splat(0);
++var helper_counts: [helper_slots]u64 = @splat(0);
++
++fn helperCounted(x: u64, cpu: u64, raw: u64, pc: u64) callconv(.c) u64 {
++    const word: u32 = @truncate(raw);
++    var i: usize = @intCast((@as(u64, word) *% 0x9E3779B97F4A7C15) >> 48);
++    for (0..helper_slots) |_| {
++        if (helper_counts[i] == 0 or helper_words[i] == word) {
++            helper_words[i] = word;
++            helper_counts[i] += 1;
++            break;
++        }
++        i = (i + 1) & (helper_slots - 1);
++    }
++    return opexec.jitGeneric(x, cpu, raw, pc);
++}
++
++export fn kw_njit_helper_top(words: [*]u32, counts: [*]u64, n: usize) usize {
++    var taken: [helper_slots]bool = @splat(false);
++    var k: usize = 0;
++    while (k < n) : (k += 1) {
++        var best: usize = helper_slots;
++        for (0..helper_slots) |i| {
++            if (taken[i] or helper_counts[i] == 0) continue;
++            if (best == helper_slots or helper_counts[i] > helper_counts[best]) best = i;
++        }
++        if (best == helper_slots) break;
++        taken[best] = true;
++        words[k] = helper_words[best];
++        counts[k] = helper_counts[best];
++    }
++    return k;
++}
++
++/// Bit 0 turns njit on, bit 1 counts helper words, and bits 2..4 turn off
++/// native FP, chaining and TLB refill. A nonzero `passes` sets the
++/// threshold.
++pub export fn kw_njit_config(flags: u32, passes: u32) void {
++    var fpcr: u64 = 0;
++    if (enabled) asm volatile ("mrs %[r], fpcr"
++        : [r] "=r" (fpcr),
++    );
++    if (fpcr != 0) @panic("njit: host FPCR is not 0");
++    on = enabled and flags & 1 != 0;
++    count_helpers = flags & 2 != 0;
++    fp_on = flags & 4 == 0;
++    chain_on = flags & 8 == 0;
++    fill_on = flags & 16 == 0;
++    if (passes != 0) threshold = passes;
++}
++
++export fn kw_njit_stats(out: [*]u64, n: usize) usize {
++    const words: [*]const u64 = @ptrCast(&stats);
++    const k = @min(n, @sizeOf(Stats) / 8);
++    for (0..k) |i| out[i] = words[i];
++    return k;
++}
++
++// ---- what runs natively ------------------------------------------------------------
++
++/// A slot's bit in a set of guest registers; slots from 32 on are not
++/// general registers and have none.
++inline fn bit(slot: u8) u64 {
++    return if (slot < 32) @as(u64, 1) << @intCast(slot) else 0;
++}
++
++const RegisterUse = struct { reads: u64 = 0, writes: u64 = 0 };
++
++/// A V register's bit in a set of V registers (mod 32).
++inline fn vbit(register: u32) u32 {
++    return @as(u32, 1) << @intCast(register & 31);
++}
++
++/// The V-register bit of a word's Rd, Rn, Rm or Ra field.
++inline fn vecD(w: u32) u32 {
++    return vbit(w);
++}
++inline fn vecN(w: u32) u32 {
++    return vbit(w >> 5);
++}
++inline fn vecM(w: u32) u32 {
++    return vbit(w >> 16);
++}
++inline fn vecA(w: u32) u32 {
++    return vbit(w >> 10);
++}
++
++/// The slot of a 5-bit register field that reads 31 as SP.
++inline fn slotSp(field: u32) u8 {
++    return @intCast(field & 31);
++}
++
++/// The slot of a 5-bit register field that reads 31 as XZR.
++inline fn slotZr(field: u32) u8 {
++    return if (field & 31 == 31) ops.zr else @intCast(field & 31);
++}
++
++/// The V register of a slot from ops.v0_slot on (two slots per register).
++fn vectorIndex(slot: u8) u32 {
++    return (@as(u32, slot) - ops.v0_slot) / 2;
++}
++
++/// An FP / AdvSIMD data-processing word the host runs as it is (V
++/// registers keep their numbers): the V registers it may touch (a
++/// superset), and whether Rn is a general register it reads or Rd one it
++/// writes. Null: not translated (jitGeneric runs it).
++const VectorWord = struct { vectors: u32, reads_rn: bool = false, writes_rd: bool = false };
++
++fn vectorWord(w: u32) ?VectorWord {
++    // Scalar FP: bits 30:29 = 00, 28:24 = 11110, bit 21 = 1.
++    if (w & 0x7F20_0000 == 0x1E20_0000) return scalarFp(w);
++    if (w & 0xFF00_0000 == 0x1F00_0000) { // FMADD, FMSUB, FNMADD, FNMSUB
++        if ((w >> 22) & 3 >= 2) return null;
++        return .{ .vectors = vecD(w) | vecN(w) | vecM(w) | vecA(w) };
++    }
++    if (w & 0xFF3E_0C00 == 0x4E28_0800) { // AES
++        const opcode = (w >> 12) & 31;
++        if (opcode < 4 or opcode > 7) return null;
++        return .{ .vectors = vecD(w) | vecN(w) };
++    }
++    if (w & 0xFF20_8C00 == 0x5E00_0000) { // SHA-1, SHA-256 three-register
++        if ((w >> 12) & 7 > 6) return null;
++        return .{ .vectors = vecD(w) | vecN(w) | vecM(w) };
++    }
++    if (w & 0xFF3E_0C00 == 0x5E28_0800) { // SHA-1, SHA-256 two-register
++        if ((w >> 12) & 31 > 2) return null;
++        return .{ .vectors = vecD(w) | vecN(w) };
++    }
++    if (w >> 31 != 0) return null;
++    return switch ((w >> 24) & 31) {
++        0b01110 => simdRegisters(w),
++        0b01111 => simdImmediate(w),
++        else => null,
++    };
++}
++
++fn scalarFp(w: u32) ?VectorWord {
++    if (w & 0xFC00 == 0) return fpIntegerConversion(w);
++    if (w >> 31 != 0 or (w >> 22) & 3 >= 2) return null;
++    switch ((w >> 10) & 3) {
++        2 => { // 2-source
++            if ((w >> 12) & 15 > 8) return null;
++            return .{ .vectors = vecD(w) | vecN(w) | vecM(w) };
++        },
++        3 => return .{ .vectors = vecD(w) | vecN(w) | vecM(w) }, // FCSEL
++        1 => return .{ .vectors = vecN(w) | vecM(w) }, // FCCMP, FCCMPE
++        else => {},
++    }
++    // FCMP, FCMPE: bits 4:3 pick the form.
++    if (w & 0xFC07 == 0x2000) return .{ .vectors = vecN(w) | vecM(w) };
++    if (w & 0x1FE0 == 0x1000) return .{ .vectors = vecD(w) }; // FMOV (scalar, immediate)
++    if (w & 0x7C00 == 0x4000) { // 1-source
++        const opcode = (w >> 15) & 63;
++        if (opcode <= 5 or (opcode >= 8 and opcode <= 15 and opcode != 13)) {
++            return .{ .vectors = vecD(w) | vecN(w) };
++        }
++        return null;
++    }
++    return null;
++}
++
++/// Conversions between FP and general registers.
++fn fpIntegerConversion(w: u32) ?VectorWord {
++    const ftype = (w >> 22) & 3;
++    const sf = w >> 31;
++    const rmode = (w >> 19) & 3;
++    const opcode = (w >> 16) & 7;
++    const from_general: VectorWord = .{ .vectors = vecD(w), .reads_rn = true };
++    const to_general: VectorWord = .{ .vectors = vecN(w), .writes_rd = true };
++    if (ftype == 2) { // FMOV to and from the upper half of a V register
++        if (rmode == 1 and sf == 1 and opcode == 7) return from_general;
++        if (rmode == 1 and sf == 1 and opcode == 6) return to_general;
++        return null;
++    }
++    if (ftype == 3) return null;
++    return switch (opcode) {
++        2, 3 => if (rmode == 0) from_general else null, // SCVTF, UCVTF
++        7 => if (rmode == 0 and sf == ftype) from_general else null, // FMOV general to FP
++        6 => if (rmode == 0 and sf == ftype) to_general else null, // FMOV FP to general
++        0, 1 => to_general, // FCVT{N,P,M,Z}{S,U}
++        4, 5 => if (rmode == 0) to_general else null, // FCVTA{S,U}
++        else => null,
++    };
++}
++
++/// AdvSIMD register forms: bits 28:24 = 01110.
++fn simdRegisters(w: u32) ?VectorWord {
++    const dn: VectorWord = .{ .vectors = vecD(w) | vecN(w) };
++    const dnm: VectorWord = .{ .vectors = vecD(w) | vecN(w) | vecM(w) };
++    if (w & (1 << 21) != 0) {
++        if (w & 0x400 != 0) return dnm; // three same
++        if (w & 0xC00 == 0) return dnm; // three different
++        if ((w >> 17) & 15 == 0) return simdTwoRegisterMisc(w);
++        if ((w >> 17) & 15 == 8) return dn; // across lanes
++        return null;
++    }
++    if (w & 0x2000_0000 == 0) return simdCopyPermuteTable(w);
++    if (w & 0x00E0_8400 == 0x0000_0400) { // INS (element)
++        return if ((w >> 16) & 15 != 0) dn else null;
++    }
++    if (w & 0x00E0_8400 == 0) return dnm; // EXT
++    return null;
++}
++
++fn simdTwoRegisterMisc(w: u32) ?VectorWord {
++    const opcode = (w >> 12) & 31;
++    const size = (w >> 22) & 3;
++    const u_bit = (w >> 29) & 1;
++    if (opcode >= 0x1E and size < 2) return null; // FRINT32/64
++    if (u_bit == 0 and size == 2 and opcode == 0x16) return null; // BFCVTN
++    return .{ .vectors = vecD(w) | vecN(w) };
++}
++
++/// AdvSIMD copy, permute and table lookup: bit 29 = 0.
++fn simdCopyPermuteTable(w: u32) ?VectorWord {
++    if (w & 0x00E0_8400 == 0x0000_0400) { // copy
++        if ((w >> 16) & 15 == 0) return null;
++        return switch ((w >> 11) & 15) {
++            0 => .{ .vectors = vecD(w) | vecN(w) }, // DUP (element)
++            1, 3 => .{ .vectors = vecD(w), .reads_rn = true }, // DUP, INS (general)
++            5, 7 => .{ .vectors = vecN(w), .writes_rd = true }, // SMOV, UMOV
++            else => null,
++        };
++    }
++    if (w & 0x0020_8C00 == 0x0000_0800) { // permute
++        return .{ .vectors = vecD(w) | vecN(w) | vecM(w) };
++    }
++    if (w & 0x0020_8C00 == 0x0000_0000) { // TBL, TBX: one to four table registers from Rn
++        const rn = (w >> 5) & 31;
++        const len = (w >> 13) & 3;
++        var vectors: u32 = vecD(w) | vecM(w);
++        for (0..len + 1) |i| vectors |= vbit(rn + @as(u32, @intCast(i)));
++        return .{ .vectors = vectors };
++    }
++    return null;
++}
++
++/// AdvSIMD modified immediate and shift by immediate: bits 28:24 = 01111.
++fn simdImmediate(w: u32) ?VectorWord {
++    if (w & 0x400 == 0) return null; // by element: not translated
++    if ((w >> 19) & 31 == 0) { // modified immediate
++        return if (w & 0x800 == 0) .{ .vectors = vecD(w) } else null;
++    }
++    if ((w >> 22) & 1 == 1 and (w >> 30) & 1 == 0) return null; // immh 1xxx, Q = 0
++    const opcode = (w >> 11) & 31;
++    const u_bit = (w >> 29) & 1;
++    return switch (opcode) {
++        0, 2, 4, 6, 10, 16, 20 => .{ .vectors = vecD(w) | vecN(w) },
++        8 => if (u_bit == 1) .{ .vectors = vecD(w) | vecN(w) } else null,
++        else => null,
++    };
++}
++
++/// AdvSIMD load/store of structures (LD1..LD4, ST1..ST4, LDnR), no offset
++/// or post-index: bytes moved and registers Rt.. (mod 32).
++const StructAccess = struct { load: bool, bytes: u32, registers: u32, post: bool };
++
++fn structAccess(w: u32) ?StructAccess {
++    const load = (w >> 22) & 1 == 1;
++    const post = w & (1 << 23) != 0;
++    if (w & 0xBFBF_0000 == 0x0C00_0000 or w & 0xBFA0_0000 == 0x0C80_0000) {
++        return multipleStructures(w, load, post);
++    }
++    if (w & 0xBF9F_0000 == 0x0D00_0000 or w & 0xBF80_0000 == 0x0D80_0000) {
++        return singleStructure(w, load, post);
++    }
++    return null;
++}
++
++/// LD1..LD4 and ST1..ST4 (multiple structures): whole registers.
++fn multipleStructures(w: u32, load: bool, post: bool) ?StructAccess {
++    const q = (w >> 30) & 1;
++    const opcode = (w >> 12) & 15;
++    const size = (w >> 10) & 3;
++    const registers: u32 = switch (opcode) {
++        0, 2 => 4,
++        4, 6 => 3,
++        7 => 1,
++        8, 10 => 2,
++        else => return null,
++    };
++    // .1D is reserved for the interleaving forms (LD2..LD4, ST2..ST4).
++    if (size == 3 and q == 0 and (opcode == 0 or opcode == 4 or opcode == 8)) return null;
++    const register_bytes: u32 = if (q == 1) 16 else 8;
++    return .{
++        .load = load,
++        .bytes = registers * register_bytes,
++        .registers = registers,
++        .post = post,
++    };
++}
++
++/// LD1..LD4 and ST1..ST4 (single structure), LD1R..LD4R: one element per
++/// register.
++fn singleStructure(w: u32, load: bool, post: bool) ?StructAccess {
++    const r_bit = (w >> 21) & 1;
++    const opcode = (w >> 13) & 7;
++    const s_bit = (w >> 12) & 1;
++    const size = (w >> 10) & 3;
++    const registers = (((opcode & 1) << 1) | r_bit) + 1;
++    const element_bytes: u32 = switch (opcode >> 1) {
++        0 => 1,
++        1 => if (size & 1 != 0) return null else 2,
++        2 => blk: {
++            if (size & 2 != 0) return null;
++            if (size & 1 == 0) break :blk 4;
++            if (s_bit != 0) return null;
++            break :blk 8;
++        },
++        else => blk: { // LDnR: loads only
++            if (!load or s_bit != 0) return null;
++            break :blk @as(u32, 1) << @intCast(size);
++        },
++    };
++    return .{
++        .load = load,
++        .bytes = registers * element_bytes,
++        .registers = registers,
++        .post = post,
++    };
++}
++
++/// V registers an op touches natively (a superset).
++fn vectorUse(o: Op) u32 {
++    return switch (o.h) {
++        .generic => genericVectorUse(o.aux()),
++        .ldr_v, .ldr_q_i, .ldr_q_w, .ldr_q_r => vbit(vectorIndex(o.a)),
++        .str_q_i, .str_q_w, .str_q_r => vbit(vectorIndex(o.a)),
++        .ldp_q, .ldp_q_w, .stp_q, .stp_q_w => vbit(vectorIndex(o.a)) | vbit(vectorIndex(o.c)),
++        .str8_i, .str16_i, .str32_i, .str64_i => storedVector(o.a),
++        .str8_w, .str16_w, .str32_w, .str64_w => storedVector(o.a),
++        .str8_r, .str16_r, .str32_r, .str64_r => storedVector(o.a),
++        .stp32, .stp64, .stp32_w, .stp64_w => storedVector(o.a) | storedVector(o.c),
++        else => 0,
++    };
++}
++
++/// A store's data slot: a general register, or a V register's low half.
++fn storedVector(slot: u8) u32 {
++    return if (slot >= ops.v0_slot) vbit(vectorIndex(slot)) else 0;
++}
++
++fn genericVectorUse(w: u32) u32 {
++    if (vectorWord(w)) |vector_word| return vector_word.vectors;
++    const access = structAccess(w) orelse return 0;
++    var vectors: u32 = 0;
++    for (0..access.registers) |i| vectors |= vbit((w & 31) + @as(u32, @intCast(i)));
++    return vectors;
++}
++
++/// Guest registers (slots 0..31) an op reads and writes natively.
++fn registerUse(o: Op) RegisterUse {
++    const a = bit(o.a);
++    const b = bit(o.b);
++    const c = bit(o.c);
++    const unary: RegisterUse = .{ .reads = b, .writes = a };
++    const binary: RegisterUse = .{ .reads = b | c, .writes = a };
++    return switch (o.h) {
++        .bl_f, .bl => .{ .writes = bit(30) },
++        .movi => .{ .writes = a },
++        .movk => .{ .reads = a, .writes = a },
++        .mov, .add_i, .adds_i, .logic_i, .ands_i, .ubfm, .sbfm, .rev1 => unary,
++        .bfm => .{ .reads = a | b, .writes = a },
++        .addsub_r, .addsubs_r, .add_rr, .adds_rr, .logic_r, .ands_r, .logic_ror => binary,
++        .extr, .lslv, .lsrv, .asrv, .rorv, .csel, .umulh, .smulh, .udiv, .sdiv, .adc => binary,
++        .ccmp => .{ .reads = b | c },
++        .madd, .maddl => .{ .reads = b | c | bit(o.d), .writes = a },
++        .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i => .{ .reads = b, .writes = a },
++        .ldr8_w, .ldr16_w, .ldr32_w, .ldr64_w => .{ .reads = b, .writes = a | b },
++        .ldr8_r, .ldr16_r, .ldr32_r, .ldr64_r => .{ .reads = b | c, .writes = a },
++        .str8_i, .str16_i, .str32_i, .str64_i => .{ .reads = a | b },
++        .str8_w, .str16_w, .str32_w, .str64_w => .{ .reads = a | b, .writes = b },
++        .str8_r, .str16_r, .str32_r, .str64_r => .{ .reads = a | b | c },
++        .ldp32, .ldp64 => .{ .reads = b, .writes = a | c },
++        .ldp32_w, .ldp64_w => .{ .reads = b, .writes = a | b | c },
++        .stp32, .stp64 => .{ .reads = a | b | c },
++        .stp32_w, .stp64_w => .{ .reads = a | b | c, .writes = b },
++        .cbz, .cbz_x, .tbz, .tbz_x => .{ .reads = a },
++        .br => .{ .reads = b },
++        .blr => .{ .reads = b, .writes = bit(30) },
++        .ldr_v => switch (o.e) {
++            0 => .{ .reads = b },
++            1 => .{ .reads = b, .writes = b },
++            else => .{ .reads = b | c },
++        },
++        .ldr_q_i, .str_q_i, .ldp_q, .stp_q => .{ .reads = b },
++        .ldr_q_w, .str_q_w, .ldp_q_w, .stp_q_w => .{ .reads = b, .writes = b },
++        .ldr_q_r, .str_q_r => .{ .reads = b | c },
++        .generic => genericRegisterUse(o.aux()),
++        else => .{},
++    };
++}
++
++fn genericRegisterUse(w: u32) RegisterUse {
++    if (vectorWord(w)) |vector_word| return .{
++        .reads = if (vector_word.reads_rn) bit(slotZr(w >> 5)) else 0,
++        .writes = if (vector_word.writes_rd) bit(slotZr(w)) else 0,
++    };
++    const access = structAccess(w) orelse return .{};
++    const base = slotSp(w >> 5);
++    const rm = (w >> 16) & 31;
++    // Post-index adds Rm, or the bytes moved when Rm is 31.
++    const index: u64 = if (access.post and rm != 31) bit(slotZr(rm)) else 0;
++    return .{ .reads = bit(base) | index, .writes = if (access.post) bit(base) else 0 };
++}
++
++/// Whether an op is translated natively (else: jitGeneric on its word).
++fn runsNatively(cpu: *Cpu, o: Op) bool {
++    return switch (o.h) {
++        .ldp_q, .ldp_q_w => fp_on and o.a != o.c,
++        .ldr_v, .ldr_q_i, .ldr_q_w, .ldr_q_r => fp_on,
++        .str_q_i, .str_q_w, .str_q_r, .stp_q, .stp_q_w => fp_on,
++        .generic => fp_on and genericRunsNatively(cpu, o.aux()),
++        .mov => o.a == ops.tpidr_slot or o.b == ops.tpidr_slot or
++            o.imm == std.math.maxInt(u64) or o.imm == 0xffff_ffff,
++        else => true,
++    };
++}
++
++/// Whether a generic word may run on the host. structAccess rejects the
++/// reserved structure forms itself; vectorWord takes whole encoding
++/// classes, so its words also need the reference interpreter to retire
++/// them. Otherwise the host raises SIGILL on a reserved encoding the guest
++/// must see as undefined (MLS on 64-bit lanes), or runs an instruction the
++/// guest's ID registers do not offer.
++fn genericRunsNatively(cpu: *Cpu, word: u32) bool {
++    if (structAccess(word) != null) return true;
++    if (vectorWord(word) == null) return false;
++    return referenceRetires(cpu, word);
++}
++
++/// Runs a register-only word once on scratch registers and a copy of the
++/// hart, as kwemu-a64-classify does: no memory, no state of the guest.
++fn referenceRetires(cpu: *Cpu, word: u32) bool {
++    var registers: common.Regs = .{};
++    var hart = cpu.priv.hart;
++    const scratch: common.St = .{ .r = &registers, .h = &hart, .m = cpu };
++    const event = decode.exec(scratch, word) catch return false;
++    return event == .next;
++}
++
++const AddressMode = enum {
++    /// Base plus an immediate offset.
++    offset,
++    /// Pre- or post-index: the base register is written back.
++    writeback,
++    /// Base plus an index register, shifted or extended.
++    register,
++};
++
++const MemoryAccess = struct { load: bool, size_log2: u2, pair: bool, mode: AddressMode };
++
++fn memoryAccess(h: H) ?MemoryAccess {
++    return switch (h) {
++        .ldr8_i => .{ .load = true, .size_log2 = 0, .pair = false, .mode = .offset },
++        .ldr16_i => .{ .load = true, .size_log2 = 1, .pair = false, .mode = .offset },
++        .ldr32_i => .{ .load = true, .size_log2 = 2, .pair = false, .mode = .offset },
++        .ldr64_i => .{ .load = true, .size_log2 = 3, .pair = false, .mode = .offset },
++        .ldr8_w => .{ .load = true, .size_log2 = 0, .pair = false, .mode = .writeback },
++        .ldr16_w => .{ .load = true, .size_log2 = 1, .pair = false, .mode = .writeback },
++        .ldr32_w => .{ .load = true, .size_log2 = 2, .pair = false, .mode = .writeback },
++        .ldr64_w => .{ .load = true, .size_log2 = 3, .pair = false, .mode = .writeback },
++        .ldr8_r => .{ .load = true, .size_log2 = 0, .pair = false, .mode = .register },
++        .ldr16_r => .{ .load = true, .size_log2 = 1, .pair = false, .mode = .register },
++        .ldr32_r => .{ .load = true, .size_log2 = 2, .pair = false, .mode = .register },
++        .ldr64_r => .{ .load = true, .size_log2 = 3, .pair = false, .mode = .register },
++        .str8_i => .{ .load = false, .size_log2 = 0, .pair = false, .mode = .offset },
++        .str16_i => .{ .load = false, .size_log2 = 1, .pair = false, .mode = .offset },
++        .str32_i => .{ .load = false, .size_log2 = 2, .pair = false, .mode = .offset },
++        .str64_i => .{ .load = false, .size_log2 = 3, .pair = false, .mode = .offset },
++        .str8_w => .{ .load = false, .size_log2 = 0, .pair = false, .mode = .writeback },
++        .str16_w => .{ .load = false, .size_log2 = 1, .pair = false, .mode = .writeback },
++        .str32_w => .{ .load = false, .size_log2 = 2, .pair = false, .mode = .writeback },
++        .str64_w => .{ .load = false, .size_log2 = 3, .pair = false, .mode = .writeback },
++        .str8_r => .{ .load = false, .size_log2 = 0, .pair = false, .mode = .register },
++        .str16_r => .{ .load = false, .size_log2 = 1, .pair = false, .mode = .register },
++        .str32_r => .{ .load = false, .size_log2 = 2, .pair = false, .mode = .register },
++        .str64_r => .{ .load = false, .size_log2 = 3, .pair = false, .mode = .register },
++        .ldp32 => .{ .load = true, .size_log2 = 2, .pair = true, .mode = .offset },
++        .ldp64 => .{ .load = true, .size_log2 = 3, .pair = true, .mode = .offset },
++        .ldp32_w => .{ .load = true, .size_log2 = 2, .pair = true, .mode = .writeback },
++        .ldp64_w => .{ .load = true, .size_log2 = 3, .pair = true, .mode = .writeback },
++        .stp32 => .{ .load = false, .size_log2 = 2, .pair = true, .mode = .offset },
++        .stp64 => .{ .load = false, .size_log2 = 3, .pair = true, .mode = .offset },
++        .stp32_w => .{ .load = false, .size_log2 = 2, .pair = true, .mode = .writeback },
++        .stp64_w => .{ .load = false, .size_log2 = 3, .pair = true, .mode = .writeback },
++        else => null,
++    };
++}
++
++/// LDP with no offset: of X registers, LDPSW, or of W registers.
++fn loadPairBase(size_log2: u2, sign_extends: bool) u32 {
++    if (size_log2 == 3) return 0xA940_0000;
++    return if (sign_extends) 0x6940_0000 else 0x2940_0000;
++}
++
++// ---- translation -----------------------------------------------------------------
++
++const max_words = 12288;
++/// Every TBZ/TBNZ (8192 words either way) reaches every label of code
++/// shorter than this.
++const max_code_words = 8000;
++/// More than a block's exits can take: each exit takes at most one cell.
++const cells_per_block_max = 1024;
++/// Code is assembled here, then installed in the cache.
++var staging: [max_words]u32 = undefined;
++const frame_bytes: i32 = 160;
++const unmapped: u8 = 0xff;
++
++const Fixup = struct { at: u32, label: u16 };
++
++/// Out-of-line code after the block's body, reached by a branch to `label`.
++const Stub = struct {
++    label: u16,
++    /// Whether guest state was in regs memory at the branch (after a
++    /// jitGeneric call) rather than in host registers.
++    in_memory: bool,
++    kind: Kind,
++
++    const Kind = union(enum) {
++        exit: Exit,
++        /// Hands this op back.
++        handback: u32,
++        fill: Fill,
++    };
++    /// Leaves with pc and code, through a cell when `chain`; `refund`:
++    /// instructions of this block not run.
++    const Exit = struct { pc: u64, code: u32, chain: bool, refund: u32 };
++    /// A data-TLB miss of op `op`: refill, then retry from label `retry`.
++    const Fill = struct { op: u32, load: bool, bytes: u32, retry: u16 };
++};
++
++/// Translates one block into `staging`. Overflowing a table or the buffer
++/// clears `ok`, and the translation is dropped. In the methods `o` is an
++/// op, `w` its guest word and `k` its index in the block.
++const Emitter = struct {
++    cpu: *Cpu = undefined,
++    block: *const Block = undefined,
++    word_count: usize = 0,
++    ok: bool = true,
++    fixups: [2048]Fixup = undefined,
++    fixup_count: usize = 0,
++    /// Word offsets of labels; maxInt(u32) until bound.
++    labels: [600]u32 = undefined,
++    label_count: usize = 0,
++    stubs: [256]Stub = undefined,
++    stub_count: usize = 0,
++    /// The host register of each guest register slot the block uses.
++    slot_hosts: [32]u8 = @splat(unmapped),
++    slots_used: u64 = 0,
++    slots_written: u64 = 0,
++    /// V registers cached in the same host V registers.
++    vectors_used: u32 = 0,
++    uses_vectors: bool = false,
++    /// Cells this block's exits take (from `cells_used` on).
++    cells_taken: usize = 0,
++    /// Guest state is in regs memory and host registers are stale (after
++    /// a jitGeneric call).
++    in_memory: bool = false,
++    loop_head: u16 = 0,
++    /// The ways out: store the pc (tmp_va) and the registers, the registers
++    /// only, the pc only (registers already in regs memory), or nothing.
++    /// All return (jl_left << 8) | code, the code in tmp_entry.
++    leave_pc_regs: u16 = 0,
++    leave_regs: u16 = 0,
++    leave_pc: u16 = 0,
++    leave: u16 = 0,
++
++    fn emit(e: *Emitter, word: u32) void {
++        if (e.word_count >= max_words) {
++            e.ok = false;
++            return;
++        }
++        staging[e.word_count] = word;
++        e.word_count += 1;
++    }
++
++    fn label(e: *Emitter) u16 {
++        if (e.label_count >= e.labels.len) {
++            e.ok = false;
++            return 0;
++        }
++        e.labels[e.label_count] = std.math.maxInt(u32);
++        e.label_count += 1;
++        return @intCast(e.label_count - 1);
++    }
++
++    fn bind(e: *Emitter, target: u16) void {
++        e.labels[target] = @intCast(e.word_count);
++    }
++
++    /// A branch word whose offset goes to label `target`.
++    fn branch(e: *Emitter, word: u32, target: u16) void {
++        if (e.fixup_count >= e.fixups.len) {
++            e.ok = false;
++            return;
++        }
++        e.fixups[e.fixup_count] = .{ .at = @intCast(e.word_count), .label = target };
++        e.fixup_count += 1;
++        e.emit(word);
++    }
++
++    fn stub(e: *Emitter, in_memory: bool, kind: Stub.Kind) u16 {
++        if (e.stub_count >= e.stubs.len) {
++            e.ok = false;
++            return 0;
++        }
++        const target = e.label();
++        e.stubs[e.stub_count] = .{ .label = target, .in_memory = in_memory, .kind = kind };
++        e.stub_count += 1;
++        return target;
++    }
++
++    fn exitStub(e: *Emitter, pc: u64, code: u32, chain: bool, refund: u32) u16 {
++        const exit: Stub.Exit = .{ .pc = pc, .code = code, .chain = chain, .refund = refund };
++        return e.stub(e.in_memory, .{ .exit = exit });
++    }
++
++    fn handbackStub(e: *Emitter, k: usize) u16 {
++        return e.stub(e.in_memory, .{ .handback = @intCast(k) });
++    }
++
++    /// The host register of `slot` (0..31; ops.zr: XZR).
++    fn host(e: *Emitter, slot: u8) A.R {
++        if (slot == ops.zr) return A.xzr;
++        if (slot >= 32 or e.slot_hosts[slot] == unmapped) {
++            e.ok = false;
++            return A.xzr;
++        }
++        return @intCast(e.slot_hosts[slot]);
++    }
++
++    /// Renames the 5-bit register field at `shift` of a guest word; `sp`:
++    /// the encoding reads 31 as SP there (else as XZR).
++    fn rename(e: *Emitter, w: u32, comptime shift: u5, sp: bool) u32 {
++        const field: u8 = @intCast((w >> shift) & 31);
++        const slot: u8 = if (field == 31) (if (sp) ops.sp else ops.zr) else field;
++        return (w & ~(@as(u32, 31) << shift)) | (@as(u32, e.host(slot)) << shift);
++    }
++
++    fn renameDn(e: *Emitter, w: u32, d_sp: bool, n_sp: bool) u32 {
++        return e.rename(e.rename(w, 0, d_sp), 5, n_sp);
++    }
++
++    fn renameDnm(e: *Emitter, w: u32) u32 {
++        return e.rename(e.renameDn(w, false, false), 16, false);
++    }
++
++    /// d = v, in as few MOVZ or MOVN and MOVK words as the halfwords allow.
++    fn movImm(e: *Emitter, d: A.R, v: u64) void {
++        var nonzero: u32 = 0;
++        var ones: u32 = 0;
++        for (0..4) |i| {
++            const half: u16 = @truncate(v >> @intCast(16 * i));
++            if (half != 0) nonzero += 1;
++            if (half == 0xffff) ones += 1;
++        }
++        var first = true;
++        if (4 - ones < nonzero) {
++            for (0..4) |i| {
++                const half: u16 = @truncate(v >> @intCast(16 * i));
++                if (half == 0xffff) continue;
++                e.emit(if (first) A.movn(d, ~half, @intCast(i)) else A.movk(d, half, @intCast(i)));
++                first = false;
++            }
++            if (first) e.emit(A.movn(d, 0, 0));
++        } else {
++            for (0..4) |i| {
++                const half: u16 = @truncate(v >> @intCast(16 * i));
++                if (half == 0) continue;
++                e.emit(if (first) A.movz(d, half, @intCast(i)) else A.movk(d, half, @intCast(i)));
++                first = false;
++            }
++            if (first) e.emit(A.movz(d, 0, 0));
++        }
++    }
++
++    /// d = n + imm (n a guest host register, never XZR); may use tmp_entry.
++    fn addConst(e: *Emitter, d: A.R, n: A.R, imm: u64) void {
++        const signed: i64 = @bitCast(imm);
++        const magnitude: u64 = @abs(signed);
++        if (magnitude == 0) {
++            if (d != n) e.emit(A.mov(d, n));
++        } else if (magnitude < 4096) {
++            const imm12: u12 = @intCast(magnitude);
++            e.emit(if (signed < 0) A.subImm(d, n, imm12, false) else A.addImm(d, n, imm12, false));
++        } else if (magnitude & 0xfff == 0 and magnitude < (1 << 24)) {
++            const imm12: u12 = @intCast(magnitude >> 12);
++            e.emit(if (signed < 0) A.subImm(d, n, imm12, true) else A.addImm(d, n, imm12, true));
++        } else {
++            e.movImm(tmp_entry, imm);
++            e.emit(A.add(d, n, tmp_entry, 0, 0));
++        }
++    }
++
++    fn loadRegisters(e: *Emitter) void {
++        for (0..32) |slot| {
++            if (e.slots_used & bit(@intCast(slot)) == 0) continue;
++            e.emit(A.ldrX(e.host(@intCast(slot)), reg_x, @intCast(8 * slot)));
++        }
++        e.emit(A.ldrW(tmp_va, reg_x, off_nzcv));
++        e.emit(A.msrNzcv(tmp_va));
++        if (!e.uses_vectors) return;
++        for (0..32) |v| {
++            if (e.vectors_used & vbit(@intCast(v)) == 0) continue;
++            e.emit(A.ldrQ(@intCast(v), reg_x, off_v + 16 * @as(u32, @intCast(v))));
++        }
++        // Cumulative FP flags gather from here; storeRegisters merges them.
++        e.emit(A.msrFpsr(A.xzr));
++    }
++
++    fn storeRegisters(e: *Emitter) void {
++        for (0..32) |slot| {
++            if (e.slots_written & bit(@intCast(slot)) == 0) continue;
++            e.emit(A.strX(e.host(@intCast(slot)), reg_x, @intCast(8 * slot)));
++        }
++        e.emit(A.mrsNzcv(tmp_va));
++        e.emit(A.strW(tmp_va, reg_x, off_nzcv));
++        if (!e.uses_vectors) return;
++        for (0..32) |v| {
++            if (e.vectors_used & vbit(@intCast(v)) == 0) continue;
++            e.emit(A.strQ(@intCast(v), reg_x, off_v + 16 * @as(u32, @intCast(v))));
++        }
++        // Guest FPSR |= the host's cumulative flags (IOC..IDC, QC).
++        const skip = e.label();
++        e.emit(A.mrsFpsr(tmp_tag));
++        e.branch(A.cbzW0(tmp_tag), skip);
++        e.emit(A.ldrW(tmp_add, reg_x, off_fpsr));
++        e.emit(A.orrW(tmp_add, tmp_add, tmp_tag));
++        e.emit(A.strW(tmp_add, reg_x, off_fpsr));
++        e.emit(A.msrFpsr(A.xzr));
++        e.bind(skip);
++    }
++
++    /// Reloads the host registers after a jitGeneric call.
++    fn toRegisters(e: *Emitter) void {
++        if (!e.in_memory) return;
++        e.loadRegisters();
++        e.in_memory = false;
++    }
++
++    /// Leaves with pc and code (inline); `chain`: through a cell.
++    fn exitNow(e: *Emitter, pc: u64, code: u32, chain: bool) void {
++        if (chain) return e.chainExit(pc, code, 0, e.in_memory);
++        e.movImm(tmp_va, pc);
++        e.emit(A.movz(tmp_entry, @intCast(code), 0));
++        e.branch(A.b0(), if (e.in_memory) e.leave_pc else e.leave_pc_regs);
++    }
++
++    /// Writes back, then continues in the cell's block if `run` would enter
++    /// it next, else returns (pc, code). Target pc: `pc`, or tmp_last if
++    /// null. `refund`: instructions of this block not run (a side exit).
++    fn chainExit(e: *Emitter, pc: ?u64, code: u32, refund: u32, in_memory: bool) void {
++        if (!chaining or !chain_on or cells_used + e.cells_taken >= max_cells) {
++            if (pc) |p| e.movImm(tmp_va, p) else e.emit(A.mov(tmp_va, tmp_last));
++            e.emit(A.movz(tmp_entry, @intCast(code), 0));
++            e.branch(A.b0(), if (in_memory) e.leave_pc else e.leave_pc_regs);
++            return;
++        }
++        const cell = &cells[cells_used + e.cells_taken];
++        e.cells_taken += 1;
++        // From here x0..x4, x13, x14 and x16 are free; x15 is the target.
++        if (!in_memory) e.storeRegisters();
++        if (pc) |p| e.movImm(tmp_last, p);
++        e.emit(A.movz(tmp_entry, @intCast(code), 0));
++        const slow = e.label();
++        e.movImm(13, @intFromPtr(cell));
++        e.emit(A.ldpOff(14, 16, 13, 0)); // block, its code then
++        e.branch(A.cbz0(14), slow);
++        e.emit(A.ldrX(0, 14, off_block_pc));
++        e.emit(A.eor(0, 0, tmp_last, 0, 0));
++        e.branch(A.cbnz0(0), slow);
++        e.emit(A.ldrW(0, 14, off_block_code));
++        e.emit(A.eor(0, 0, 16, 0, 0));
++        e.branch(A.cbnz0(0), slow);
++        // tgen is one of the two live generations of pc's exec-TLB set.
++        e.emit(A.ubfx(1, tmp_last, 12, 8));
++        e.movImm(2, off_tlb_x);
++        e.emit(A.add(2, reg_cpu, 2, 0, 0));
++        e.emit(A.add(2, 2, 1, 0, 6));
++        e.emit(A.ldrX(3, 14, off_block_tgen));
++        e.emit(A.ldrX(4, 2, 16));
++        e.emit(A.eor(4, 4, 3, 0, 0));
++        const generation_ok = e.label();
++        e.branch(A.cbz0(4), generation_ok);
++        e.emit(A.ldrX(4, 2, 48));
++        e.emit(A.eor(4, 4, 3, 0, 0));
++        e.branch(A.cbnz0(4), slow);
++        e.bind(generation_ok);
++        e.emit(A.ldrW(0, reg_irq, 0));
++        e.branch(A.cbnzW0(0), slow);
++        // As run does: the rest of this block refunded, the next charged in
++        // full; return if the budget does not cover it.
++        e.emit(A.ldrhImm(0, 14, off_block_ninsn));
++        if (refund > 0) {
++            e.emit(A.addImm(1, reg_budget, @intCast(refund), false));
++        } else e.emit(A.mov(1, reg_budget));
++        e.emit(A.sub(1, 1, 0));
++        e.branch(A.tbnz0(1, 63), slow);
++        e.emit(A.mov(reg_budget, 1));
++        e.movImm(0, @intFromPtr(&cur_block));
++        e.emit(A.strX(14, 0, 0));
++        e.movImm(0, @intFromPtr(cache.?));
++        e.emit(A.subImm(16, 16, 1, false));
++        e.emit(A.add(0, 0, 16, 0, 2));
++        e.emit(A.ldurW(1, 0, -4)); // the header: the chained entry's offset
++        e.emit(A.add(0, 0, 1, 0, 2));
++        e.emit(A.brReg(0));
++        e.bind(slow);
++        e.movImm(0, @intFromPtr(&last_cell));
++        e.emit(A.strX(13, 0, 0));
++        e.emit(A.mov(tmp_va, tmp_last));
++        e.branch(A.b0(), e.leave_pc);
++    }
++
++    /// Continues at guest `target` (a direct branch's target).
++    fn jumpTo(e: *Emitter, target: u64) void {
++        if (target != e.block.pc) return e.exitNow(target, code_done, true);
++        // Self-loop: another pass if the budget allows and nothing is
++        // pending (runOps' rule), else done with pc = the block's start.
++        const out = e.exitStub(e.block.pc, code_done, false, 0);
++        e.emit(A.ldrW(tmp_va, reg_irq, 0));
++        e.branch(A.cbnzW0(tmp_va), out);
++        e.emit(A.subImm(tmp_va, reg_budget, @intCast(e.block.ninsn), false));
++        e.branch(A.tbnz0(tmp_va, 63), out);
++        e.emit(A.mov(reg_budget, tmp_va));
++        e.branch(A.b0(), e.loop_head);
++    }
++
++    /// Runs op k's word through opexec.jitGeneric: 0 continues, 1 hands the
++    /// op back, 2 (it retired, but the block must end) is a side exit.
++    fn callGeneric(e: *Emitter, k: usize, raw: u32, pc: u64) void {
++        if (!e.in_memory) e.storeRegisters();
++        e.in_memory = true;
++        e.emit(A.mov(0, reg_x));
++        e.emit(A.mov(1, reg_cpu));
++        e.movImm(2, raw);
++        e.movImm(3, pc);
++        const helper = if (count_helpers) &helperCounted else &opexec.jitGeneric;
++        e.movImm(tmp_va, @intFromPtr(helper));
++        e.emit(A.blr(tmp_va));
++        const next = e.label();
++        e.branch(A.cbz0(0), next);
++        e.emit(A.subImm(tmp_va, 0, 1, false));
++        e.branch(A.cbz0(tmp_va), e.handbackStub(k));
++        e.exitNow(pc +% 4, code_side + @as(u32, @intCast(k)), false);
++        e.bind(next);
++        stats.helper_ops += 1;
++    }
++
++    /// The guest's data-processing word with its register fields renamed.
++    fn alu(e: *Emitter, o: Op, w: u32) void {
++        // Add/sub (extended register): Rn reads 31 as SP, and so does Rd
++        // when the form does not set flags.
++        const extended = w & (1 << 21) != 0;
++        const renamed: u32 = switch (o.h) {
++            .add_i => e.renameDn(w, true, true),
++            .adds_i => e.renameDn(w, false, true),
++            .logic_i => e.renameDn(w, true, false),
++            .movk => e.rename(w, 0, false),
++            .ands_i, .ubfm, .sbfm, .bfm, .rev1 => e.renameDn(w, false, false),
++            .addsub_r => e.rename(e.renameDn(w, extended, extended), 16, false),
++            .addsubs_r => e.rename(e.renameDn(w, false, extended), 16, false),
++            // The immediate form (bit 11) has imm5 where Rm would be.
++            .ccmp => if (w & (1 << 11) == 0)
++                e.rename(e.rename(w, 5, false), 16, false)
++            else
++                e.rename(w, 5, false),
++            .madd, .maddl => e.rename(e.renameDnm(w), 10, false),
++            else => e.renameDnm(w),
++        };
++        e.emit(renamed);
++    }
++
++    /// MOV between general registers (64 or 32 bits), or to or from the
++    /// TPIDR slot.
++    fn move(e: *Emitter, o: Op) void {
++        if (o.a == ops.tpidr_slot) return e.emit(A.strX(e.host(o.b), reg_x, off_tpidr));
++        if (o.b == ops.tpidr_slot) return e.emit(A.ldrX(e.host(o.a), reg_x, off_tpidr));
++        if (o.imm == std.math.maxInt(u64)) return e.emit(A.mov(e.host(o.a), e.host(o.b)));
++        e.emit(A.movW(e.host(o.a), e.host(o.b)));
++    }
++
++    /// A store's data operand: a guest register, XZR, or a V slot's low
++    /// half (from its cached host V register, else regs memory) in `tmp`.
++    fn storeOperand(e: *Emitter, slot: u8, tmp: A.R) A.R {
++        if (slot <= ops.zr) return e.host(slot);
++        if (slot >= ops.v0_slot and e.vectors_used & vbit(vectorIndex(slot)) != 0) {
++            e.emit(A.fmovXD(tmp, @intCast(vectorIndex(slot))));
++            return tmp;
++        }
++        e.emit(A.ldrX(tmp, reg_x, @as(u32, slot) * 8));
++        return tmp;
++    }
++
++    /// va -> tmp_va: base slot plus `imm` (`pre`: added before the access),
++    /// or in register mode plus the index register transformed as
++    /// ((index << shift_left) >>a shift_right) & imm.
++    fn address(
++        e: *Emitter,
++        mode: AddressMode,
++        base: u8,
++        index: u8,
++        imm: u64,
++        pre: bool,
++        shift_left: u8,
++        shift_right: u8,
++    ) void {
++        switch (mode) {
++            .offset => {
++                if (base == ops.zr) return e.movImm(tmp_va, imm);
++                e.addConst(tmp_va, e.host(base), imm);
++            },
++            .writeback => {
++                if (!pre) return e.emit(A.mov(tmp_va, e.host(base)));
++                e.addConst(tmp_va, e.host(base), imm);
++            },
++            .register => {
++                if (shift_left == 32) {
++                    // A W index, sign-extended (all-ones mask) or zero-extended,
++                    // then shifted left by 32 - shift_right.
++                    const option: u3 = if (imm == std.math.maxInt(u64)) 6 else 2;
++                    const shift: u3 = @intCast(32 - shift_right);
++                    e.emit(A.addExt(tmp_va, e.host(base), e.host(index), option, shift));
++                } else {
++                    if (shift_right != 0 or imm != std.math.maxInt(u64)) e.ok = false;
++                    e.emit(A.add(tmp_va, e.host(base), e.host(index), 0, @intCast(shift_left)));
++                }
++            },
++        }
++    }
++
++    /// Data-TLB fast path for `bytes` at tmp_va (Cpu.readFast, writeFast):
++    /// tmp_add = host - va, else refill (or hand op k back) and retry.
++    fn tlbLookup(e: *Emitter, load: bool, bytes: u32, k: usize, retry: u16) void {
++        e.emit(A.ubfx(tmp_entry, tmp_va, 12, 10));
++        e.emit(A.add(tmp_entry, if (load) reg_tlb_read else reg_tlb_write, tmp_entry, 0, 4));
++        e.emit(A.pair0(0xA940_0000, tmp_tag, tmp_add, tmp_entry));
++        // The tag is compared with the last byte's page, which also
++        // catches an access that crosses into the next page.
++        if (bytes > 1) {
++            e.emit(A.addImm(tmp_last, tmp_va, @intCast(bytes - 1), false));
++            e.emit(A.eor(tmp_tag, tmp_tag, tmp_last, 1, 12));
++        } else e.emit(A.eor(tmp_tag, tmp_tag, tmp_va, 1, 12));
++        if (!fill_on) return e.branch(A.cbnz0(tmp_tag), e.handbackStub(k));
++        const fill: Stub.Fill = .{
++            .op = @intCast(k),
++            .load = load,
++            .bytes = bytes,
++            .retry = retry,
++        };
++        e.branch(A.cbnz0(tmp_tag), e.stub(false, .{ .fill = fill }));
++    }
++
++    /// A data-TLB miss: write back, walk the page table (Cpu.njitFill), and
++    /// retry the access from its address computation; hand the op back if
++    /// the access does not take the fast path (a fault, a page crossing, a
++    /// store into a page with decoded code).
++    fn fillPath(e: *Emitter, fill: Stub.Fill) void {
++        e.emit(A.mov(tmp_last, tmp_va)); // storeRegisters uses tmp_va
++        e.storeRegisters();
++        e.emit(A.mov(0, reg_cpu));
++        e.emit(A.mov(1, tmp_last));
++        const store_flag: u32 = if (fill.load) 0 else 0x100;
++        e.emit(A.movz(2, @intCast(fill.bytes | store_flag), 0));
++        e.movImm(tmp_va, @intFromPtr(&fillTlb));
++        e.emit(A.blr(tmp_va));
++        const filled = e.label();
++        e.branch(A.cbz0(0), filled);
++        e.emit(A.movz(tmp_entry, @intCast(fill.op), 0));
++        e.branch(A.b0(), e.leave);
++        e.bind(filled);
++        e.loadRegisters();
++        e.branch(A.b0(), fill.retry);
++    }
++
++    /// LDR B/H/S/D/Q, STR Q, LDP/STP Q.
++    fn vectorMemory(e: *Emitter, o: Op, k: usize) void {
++        const retry = e.label();
++        e.bind(retry);
++        const load = switch (o.h) {
++            .str_q_i, .str_q_w, .str_q_r, .stp_q, .stp_q_w => false,
++            else => true,
++        };
++        var pair = false;
++        var size_log2: u3 = 4;
++        var mode: AddressMode = .offset;
++        var pre = false;
++        var shift_left: u8 = 0;
++        var shift_right: u8 = 0;
++        switch (o.h) {
++            .ldr_v => {
++                size_log2 = @intCast(o.d);
++                mode = switch (o.e) {
++                    0 => .offset,
++                    1 => .writeback,
++                    else => .register,
++                };
++                pre = o.f != 0;
++                shift_left = o.f;
++                shift_right = o.g;
++            },
++            .ldr_q_i, .str_q_i => {},
++            .ldr_q_w, .str_q_w => {
++                mode = .writeback;
++                pre = o.f != 0;
++            },
++            .ldr_q_r, .str_q_r => {
++                mode = .register;
++                shift_left = o.e;
++                shift_right = o.f;
++            },
++            .ldp_q, .stp_q => pair = true,
++            .ldp_q_w, .stp_q_w => {
++                pair = true;
++                mode = .writeback;
++                pre = o.e != 0;
++            },
++            else => unreachable,
++        }
++        e.address(mode, o.b, o.c, o.imm, pre, shift_left, shift_right);
++        const registers: u32 = if (pair) 2 else 1;
++        e.tlbLookup(load, registers << size_log2, k, retry);
++        const vt: A.R = @intCast(vectorIndex(o.a));
++        if (pair) {
++            const vt2: A.R = @intCast(vectorIndex(o.c));
++            e.emit(A.add(tmp_last, tmp_va, tmp_add, 0, 0));
++            e.emit(if (load) A.ldpQ0(vt, vt2, tmp_last) else A.stpQ0(vt, vt2, tmp_last));
++        } else if (load) {
++            e.emit(A.ldrVReg(size_log2, vt, tmp_va, tmp_add));
++        } else e.emit(A.strQReg(vt, tmp_va, tmp_add));
++        if (mode == .writeback) e.addConst(e.host(o.b), e.host(o.b), o.imm);
++    }
++
++    /// LD1..LD4, ST1..ST4, LDnR: the guest's word itself, its base renamed
++    /// to the host address and its post-index done apart.
++    fn structureMemory(e: *Emitter, w: u32, access: StructAccess, k: usize) void {
++        const retry = e.label();
++        e.bind(retry);
++        const base = slotSp(w >> 5);
++        e.emit(A.mov(tmp_va, e.host(base)));
++        e.tlbLookup(access.load, access.bytes, k, retry);
++        e.emit(A.add(tmp_last, tmp_va, tmp_add, 0, 0));
++        var host_word = (w & ~@as(u32, 31 << 5)) | (@as(u32, tmp_last) << 5);
++        // Clearing bit 23 and Rm turns post-index into no offset.
++        if (access.post) host_word &= ~@as(u32, (1 << 23) | (31 << 16));
++        e.emit(host_word);
++        if (!access.post) return;
++        const rm = (w >> 16) & 31;
++        if (rm == 31) {
++            e.addConst(e.host(base), e.host(base), access.bytes);
++        } else e.emit(A.add(e.host(base), e.host(base), e.host(slotZr(rm)), 0, 0));
++    }
++
++    /// An FP / AdvSIMD data-processing word, general register fields renamed.
++    fn vectorOp(e: *Emitter, w: u32, vector_word: VectorWord) void {
++        var host_word = w;
++        if (vector_word.reads_rn) host_word = e.rename(host_word, 5, false);
++        if (vector_word.writes_rd) host_word = e.rename(host_word, 0, false);
++        e.emit(host_word);
++    }
++
++    /// LDR and STR of a general register (or a V register's low half as a
++    /// store's data), LDP and STP.
++    fn memory(e: *Emitter, o: Op, access: MemoryAccess, k: usize) void {
++        const retry = e.label();
++        e.bind(retry);
++        const writeback = access.mode == .writeback;
++        const pre = if (access.pair) o.e != 0 else o.f != 0;
++        e.address(access.mode, o.b, o.c, o.imm, pre, o.e, o.f);
++        const registers: u32 = if (access.pair) 2 else 1;
++        e.tlbLookup(access.load, registers << access.size_log2, k, retry);
++        if (access.pair) return e.memoryPair(o, access, writeback);
++        if (access.load) {
++            // opc 1 zero-extends; 2 and 3 sign-extend to 64 or 32 bits.
++            const opc: u2 = if (o.d == 0) 1 else if (o.g != 0) 3 else 2;
++            // Loading over the base of a write-back goes through tmp_tag.
++            const alias = writeback and o.a == o.b;
++            const destination = if (alias) tmp_tag else e.host(o.a);
++            e.emit(A.ldstReg(access.size_log2, opc, destination, tmp_va, tmp_add));
++            if (writeback) e.addConst(e.host(o.b), e.host(o.b), o.imm);
++            if (alias) e.emit(A.mov(e.host(o.a), tmp_tag));
++        } else {
++            const data = e.storeOperand(o.a, tmp_tag);
++            e.emit(A.ldstReg(access.size_log2, 0, data, tmp_va, tmp_add));
++            if (writeback) e.addConst(e.host(o.b), e.host(o.b), o.imm);
++        }
++    }
++
++    fn memoryPair(e: *Emitter, o: Op, access: MemoryAccess, writeback: bool) void {
++        e.emit(A.add(tmp_last, tmp_va, tmp_add, 0, 0));
++        if (access.load) {
++            const base = loadPairBase(access.size_log2, o.d == 32);
++            // Destinations that overlap each other or the written-back base
++            // go through temporaries.
++            const alias = o.a == o.c or (writeback and (o.a == o.b or o.c == o.b));
++            if (alias) {
++                e.emit(A.pair0(base, tmp_tag, tmp_entry, tmp_last));
++                if (writeback) e.addConst(e.host(o.b), e.host(o.b), o.imm);
++                e.emit(A.mov(e.host(o.a), tmp_tag));
++                e.emit(A.mov(e.host(o.c), tmp_entry));
++            } else {
++                e.emit(A.pair0(base, e.host(o.a), e.host(o.c), tmp_last));
++                if (writeback) e.addConst(e.host(o.b), e.host(o.b), o.imm);
++            }
++        } else {
++            // STP of X or W registers, no offset.
++            const base: u32 = if (access.size_log2 == 3) 0xA900_0000 else 0x2900_0000;
++            const first = e.storeOperand(o.a, tmp_tag);
++            const second = e.storeOperand(o.c, tmp_entry);
++            e.emit(A.pair0(base, first, second, tmp_last));
++            if (writeback) e.addConst(e.host(o.b), e.host(o.b), o.imm);
++        }
++    }
++
++    /// A conditional branch word (guest's, register renamed, offset 0).
++    fn condWord(e: *Emitter, o: Op, w: u32) u32 {
++        return switch (o.h) {
++            .bcond, .bcond_x => A.bcond0(@intCast(w & 15)),
++            .cbz, .cbz_x => e.rename(w, 0, false) & 0xFF00_001F,
++            else => e.rename(w, 0, false) & 0xFFF8_001F, // tbz
++        };
++    }
++
++    fn op(e: *Emitter, o: Op, w: u32, k: usize, pc: u64) void {
++        if (o.h == .nop or o.h == .b_f) return;
++        if (!runsNatively(e.cpu, o)) return e.callGeneric(k, w, pc);
++        e.toRegisters();
++        stats.native_ops += 1;
++        if (memoryAccess(o.h)) |access| return e.memory(o, access, k);
++        switch (o.h) {
++            .ldr_v, .ldr_q_i, .ldr_q_w, .ldr_q_r, .ldp_q, .ldp_q_w => e.vectorMemory(o, k),
++            .str_q_i, .str_q_w, .str_q_r, .stp_q, .stp_q_w => e.vectorMemory(o, k),
++            .generic => {
++                if (vectorWord(w)) |vector_word| return e.vectorOp(w, vector_word);
++                e.structureMemory(w, structAccess(w).?, k);
++            },
++            .movi => e.movImm(e.host(o.a), o.imm),
++            .mov => e.move(o),
++            .bl_f => e.movImm(e.host(30), pc +% 4),
++            .bcond_x, .cbz_x, .tbz_x => {
++                // Taken: a side exit that refunds the rest of the block.
++                const side = code_side + @as(u32, @intCast(k));
++                const refund = @as(u32, e.block.ninsn) - @as(u32, @intCast(k)) - 1;
++                e.branch(e.condWord(o, w), e.exitStub(o.imm, side, true, refund));
++            },
++            .bcond, .cbz, .tbz => {
++                const taken = e.label();
++                e.branch(e.condWord(o, w), taken);
++                e.exitNow(pc +% 4, code_done, true);
++                e.bind(taken);
++                e.jumpTo(o.imm);
++            },
++            .b, .goto => e.jumpTo(o.imm),
++            .bl => {
++                e.movImm(e.host(30), pc +% 4);
++                e.jumpTo(o.imm);
++            },
++            .br, .blr => {
++                e.emit(A.mov(tmp_last, e.host(o.b)));
++                if (o.h == .blr) e.movImm(e.host(30), pc +% 4);
++                e.chainExit(null, code_done, 0, false);
++            },
++            else => e.alu(o, w),
++        }
++    }
++
++    fn translate(e: *Emitter, cpu: *Cpu, block: *const Block) bool {
++        e.cpu = cpu;
++        e.block = block;
++        const first = cpu.opIndex(block.op);
++        const block_ops = cpu.opArena(Op)[first..][0..block.n];
++        const words: [*]const u32 = @ptrCast(cpu.opArena(Op) + first + block.n);
++        const op_count = e.assignRegisters(block_ops);
++        if (op_count == 0) return false;
++        if (op_count < block.n) stats.truncated += 1;
++        e.loop_head = e.label();
++        e.leave_pc_regs = e.label();
++        e.leave_regs = e.label();
++        e.leave_pc = e.label();
++        e.leave = e.label();
++        const chain_entry = e.label();
++        e.emit(0); // the header: the chained entry's offset from word 1
++        e.prologue();
++        e.bind(chain_entry);
++        if (e.uses_vectors) e.checkFpcr();
++        e.loadRegisters();
++        e.bind(e.loop_head);
++        var pc = block.pc;
++        for (block_ops[0..op_count], 0..) |o, k| {
++            // Only the first block.ninsn ops have a guest word.
++            const w: u32 = if (k < block.ninsn) words[k] else 0;
++            e.op(o, w, k, pc);
++            pc = ops.nextPc(o, pc);
++        }
++        if (op_count < block.n) { // the ops that did not fit are handed back
++            e.emit(A.movz(tmp_entry, @intCast(op_count), 0));
++            e.branch(A.b0(), if (e.in_memory) e.leave else e.leave_regs);
++        }
++        e.emitStubs();
++        e.epilogues();
++        return e.finish(chain_entry);
++    }
++
++    /// Takes ops while their guest registers fit the host pool, gives each
++    /// guest register a host register, and returns how many ops it took.
++    fn assignRegisters(e: *Emitter, block_ops: []const Op) usize {
++        var count: usize = 0;
++        for (block_ops) |o| {
++            const register_use = registerUse(o);
++            const needed = e.slots_used | register_use.reads | register_use.writes;
++            if (@popCount(needed) > pool.len) break;
++            e.slots_used = needed;
++            e.slots_written |= register_use.writes;
++            if (runsNatively(e.cpu, o)) e.vectors_used |= vectorUse(o);
++            count += 1;
++        }
++        e.uses_vectors = e.vectors_used != 0;
++        var next: usize = 0;
++        for (0..32) |slot| {
++            if (e.slots_used & bit(@intCast(slot)) == 0) continue;
++            e.slot_hosts[slot] = pool[next];
++            next += 1;
++        }
++        return count;
++    }
++
++    /// Saves the callee-saved registers (d8..d15 too: native FP uses
++    /// v8..v15) and takes the arguments. One frame layout for every block,
++    /// so chained blocks share the frame of the block entered from run.
++    fn prologue(e: *Emitter) void {
++        e.emit(A.stpPre(29, 30, 31, -frame_bytes));
++        e.emit(A.stpOff(19, 20, 31, 16));
++        e.emit(A.stpOff(21, 22, 31, 32));
++        e.emit(A.stpOff(23, 24, 31, 48));
++        e.emit(A.stpOff(25, 26, 31, 64));
++        e.emit(A.stpOff(27, 28, 31, 80));
++        e.emit(A.mov(reg_x, 0));
++        e.emit(A.mov(reg_cpu, 1));
++        e.emit(A.mov(reg_irq, 2));
++        e.emit(A.mov(reg_budget, 3));
++        e.emit(A.mov(reg_tlb_read, 4));
++        e.emit(A.addImm(reg_tlb_write, 4, 4, true));
++        e.emit(A.stpD(8, 9, 31, 96));
++        e.emit(A.stpD(10, 11, 31, 112));
++        e.emit(A.stpD(12, 13, 31, 128));
++        e.emit(A.stpD(14, 15, 31, 144));
++    }
++
++    /// FP ops run on the host's FPCR (0): a guest FPCR other than 0 (a
++    /// rounding mode, flush-to-zero, default NaN) hands op 0 back.
++    fn checkFpcr(e: *Emitter) void {
++        const fpcr_zero = e.label();
++        e.emit(A.ldrW(tmp_va, reg_x, off_fpcr));
++        e.branch(A.cbzW0(tmp_va), fpcr_zero);
++        e.emit(A.movz(tmp_entry, 0, 0));
++        e.branch(A.b0(), e.leave);
++        e.bind(fpcr_zero);
++    }
++
++    fn emitStubs(e: *Emitter) void {
++        for (e.stubs[0..e.stub_count]) |s| {
++            e.bind(s.label);
++            switch (s.kind) {
++                .fill => |fill| e.fillPath(fill),
++                .handback => |k| {
++                    e.emit(A.movz(tmp_entry, @intCast(k), 0));
++                    e.branch(A.b0(), if (s.in_memory) e.leave else e.leave_regs);
++                },
++                .exit => |exit| if (exit.chain) {
++                    e.chainExit(exit.pc, exit.code, exit.refund, s.in_memory);
++                } else {
++                    e.movImm(tmp_va, exit.pc);
++                    e.emit(A.movz(tmp_entry, @intCast(exit.code), 0));
++                    e.branch(A.b0(), if (s.in_memory) e.leave_pc else e.leave_pc_regs);
++                },
++            }
++        }
++    }
++
++    fn epilogues(e: *Emitter) void {
++        e.bind(e.leave_pc);
++        e.emit(A.strX(tmp_va, reg_x, off_pc));
++        e.branch(A.b0(), e.leave);
++        e.bind(e.leave_pc_regs);
++        e.emit(A.strX(tmp_va, reg_x, off_pc));
++        e.bind(e.leave_regs);
++        e.storeRegisters();
++        e.bind(e.leave);
++        e.emit(A.orr(0, tmp_entry, reg_budget, 0, 8));
++        e.emit(A.ldpOff(19, 20, 31, 16));
++        e.emit(A.ldpOff(21, 22, 31, 32));
++        e.emit(A.ldpOff(23, 24, 31, 48));
++        e.emit(A.ldpOff(25, 26, 31, 64));
++        e.emit(A.ldpOff(27, 28, 31, 80));
++        e.emit(A.ldpD(8, 9, 31, 96));
++        e.emit(A.ldpD(10, 11, 31, 112));
++        e.emit(A.ldpD(12, 13, 31, 128));
++        e.emit(A.ldpD(14, 15, 31, 144));
++        e.emit(A.ldpPost(29, 30, 31, frame_bytes));
++        e.emit(A.ret);
++    }
++
++    /// Patches every branch to its label: false if the code is too long or
++    /// a label was never bound.
++    fn finish(e: *Emitter, chain_entry: u16) bool {
++        if (!e.ok or e.word_count > max_code_words) return false;
++        staging[0] = e.labels[chain_entry] - 1;
++        for (e.fixups[0..e.fixup_count]) |fixup| {
++            const target = e.labels[fixup.label];
++            if (target == std.math.maxInt(u32)) return false;
++            staging[fixup.at] = A.patch(staging[fixup.at], fixup.at, target);
++        }
++        return true;
++    }
++};
++
++/// -Dkwemu-stats builds: kwemu's block-cache and page-walk counters
++/// (Stats, src/emu/kwemu.zig), first `n` fields.
++export fn kw_njit_kwstats(cpu: *Cpu, out: [*]u64, n: usize) usize {
++    if (!kwemu.stats_on) return 0;
++    const s = &cpu.priv.stats;
++    const values = [_]u64{
++        s.lookups_slow, s.revalidated, s.decoded, s.resets,  s.blocks,      s.block_insns,
++        s.single_steps, s.walks_r,     s.walks_w, s.walks_x, s.generic_ops,
++    };
++    const k = @min(n, values.len);
++    for (0..k) |i| out[i] = values[i];
++    return k;
++}
+--- /dev/null
++++ b/src/a64/njit/state.zig
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! Native JIT (njit): the per-block field kwemu.Block carries when the
++//! native back end is built in (kwemu_options.njit). Empty otherwise, so
++//! the default build keeps kwemu's block layout.
++
++const options = @import("kwemu_options");
++
++pub const enabled = @hasDecl(options, "njit") and options.njit;
++
++/// `hits`: passes counted towards the compile threshold (`never`: do not
++/// compile). `code`: offset / 4 + 1 of the block's code in the code cache
++/// (0: none). Reset by every decode of the block (`b.* = .{...}`), kept by
++/// revalidation: the code depends only on pc and the raw words.
++pub const BlockState = if (enabled) extern struct {
++    hits: u32 = 0,
++    code: u32 = 0,
++} else extern struct {};
++
++pub const never: u32 = 0xffff_ffff;
+--- a/src/a64/tier.zig
++++ b/src/a64/tier.zig
+@@ -20,6 +20,11 @@
+ const c = @import("common.zig");
+ const ops = @import("ops.zig");
+ const opexec = @import("opexec.zig");
++/// Native JIT (AArch64 hosts; src/a64/njit).
++const nj = @import("njit/njit.zig");
++comptime {
++    if (nj.enabled) _ = nj;
++}
+ const decode = @import("decode.zig");
+ const branch = @import("branch.zig");
+ const core = @import("../cpu/core.zig");
+@@ -273,6 +278,7 @@
+         cpu.icount +%= start - left;
+     }
+     _ = epochCheck(cpu); // an exception return: a context synchronisation
++    if (nj.enabled) nj.last_cell = null;
+     const irq = cpu.irq_pending;
+     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
+     const x: [*]u64 = @ptrCast(&regs.x);
+@@ -293,6 +299,7 @@
+             error.Misaligned => event(cpu, .misaligned, 0, regs.pc, 0),
+             error.PageFault => event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0),
+         };
++        if (nj.enabled and nj.on) nj.link(b);
+         if (jc.enabled and left_region) {
+             if (kwemu.stats_on) jit.C.countNext(cpu, xk, xb, b, xs);
+             left_region = false;
+@@ -335,6 +342,39 @@
+         // Budget runOps may spend on further self-loop passes.
+         var cap = left;
+         if (kwemu.stats_on) axReason(cpu, Ax.never);
++        if (nj.enabled and nj.on) {
++            if (nj.ready(cpu, blk)) {
++                // As the wasm JIT's entry below: blk charged in full, jl
++                // for further self-loop passes.
++                const budget_before = left + blk.ninsn;
++                const jl = @min(left, jc.max_jl);
++                const ret = nj.enter(cpu, blk, x, jl);
++                left = left - jl + (ret >> 8);
++                // Chained blocks: the code refers to the last one entered.
++                blk = nj.cur_block;
++                const code: u32 = @intCast(ret & 0xff);
++                if (code >= jc.code_done) {
++                    std.debug.assert(code == jc.code_done or code >= jc.code_side);
++                    if (code >= jc.code_side) {
++                        // A side exit refunds only what the block was charged.
++                        std.debug.assert(code - jc.code_side < blk.ninsn);
++                        left += blk.ninsn - (code - jc.code_side + 1);
++                    }
++                    std.debug.assert(left <= budget_before);
++                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
++                    _ = epochCheck(cpu);
++                    continue;
++                }
++                // Handed back before op `code`; compiling may have moved
++                // the ops (tenure).
++                std.debug.assert(code < blk.n);
++                std.debug.assert(left <= budget_before);
++                nj.handedBack(cpu, blk, code, x);
++                first = arena + cpu.opIndex(blk.op);
++                o = first + code;
++                cap = 0;
++            } else cap = nj.cap(blk, left);
++        }
+         if (jc.enabled) {
+             const go = jit.C.ready(cpu, blk);
+             if (go == .again) {
+@@ -386,10 +426,12 @@
+         const passes = cap - r.left;
+         left -= passes;
+         if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
++        if (nj.enabled and passes != 0) nj.loopDone(blk, passes);
+         if (r.next == .done or r.next == .side) {
+             if (r.next == .side) {
+                 // Side exit after k + 1 instructions: refund the rest.
+                 const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
++                std.debug.assert(k < blk.ninsn);
+                 left += blk.ninsn - (k + 1);
+             }
+             if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
+--- a/src/a64/tier_tests.zig
++++ b/src/a64/tier_tests.zig
+@@ -17,6 +17,7 @@
+ const kwemu = @import("../emu/kwemu.zig");
+ const jc = @import("../emu/jitcore.zig");
+ const jit_tests = @import("jit/tests.zig");
++const nj = @import("njit/njit.zig");
+ const mach = @import("machine.zig");
+ const Machine = mach.Machine;
+ const Cpu = kwemu.Cpu;
+@@ -497,6 +498,28 @@
+         4 => 24,
+         else => 31,
+     };
++}
++
++/// LD1..LD4 / ST1..ST4 (multiple structures) or LD1R..LD4R on a base, some
++/// with an immediate post-index: up to 64 bytes in one access, and 24 or 48
++/// for three registers.
++fn simdStructure(r: std.Random, bn: u32) u32 {
++    const q = r.uintLessThan(u32, 2);
++    const rt = anyReg(r);
++    const post: u32 = if (r.uintLessThan(u32, 3) == 0) (1 << 23) | (31 << 16) else 0;
++    if (r.uintLessThan(u32, 4) == 0) {
++        const replicate_pair = r.uintLessThan(u32, 2) << 21; // LD2R, LD4R
++        const three_or_four = r.uintLessThan(u32, 2) << 13; // LD3R, LD4R
++        const size = r.uintLessThan(u32, 4) << 10;
++        return 0x0d40_c000 | (q << 30) | post | replicate_pair | three_or_four | size | (bn << 5) | rt;
++    }
++    const opcodes = [_]u32{ 0b0000, 0b0010, 0b0100, 0b0110, 0b0111, 0b1000, 0b1010 };
++    const opcode = opcodes[r.uintLessThan(usize, opcodes.len)];
++    const interleaved = opcode == 0b0000 or opcode == 0b0100 or opcode == 0b1000;
++    var size = r.uintLessThan(u32, 4);
++    if (interleaved and q == 0 and size == 3) size = 2; // LD2..LD4 have no .1D form
++    const load = r.uintLessThan(u32, 2) << 22;
++    return 0x0c00_0000 | (q << 30) | load | post | (opcode << 12) | (size << 10) | (bn << 5) | rt;
+ }
+ 
+ /// One random instruction (or a short sequence) at word index `i`.
+@@ -627,6 +650,7 @@
+             };
+         },
+         93 => w = A.nop,
++        94...96 => w = simdStructure(r, base(r)),
+         else => w = 0x9100_0000 | (r.uintLessThan(u32, 64) << 10) | (rn << 5) | rd,
+     }
+     out[i] = w;
+@@ -696,7 +720,45 @@
+ 
+ /// Totals of the JIT fuzz (wasm64 unit tests).
+ var jit_totals: struct { compiles: u64 = 0, entries: u64 = 0, handbacks: u64 = 0, grows: u64 = 0, flushes: u64 = 0 } = .{};
++
++/// Totals of the native JIT fuzz (native unit tests with njit built in).
++var njit_totals: struct {
++    compiles: u64 = 0,
++    entries: u64 = 0,
++    handbacks: u64 = 0,
++    fills: u64 = 0,
++    native_ops: u64 = 0,
++    helper_ops: u64 = 0,
++} = .{};
++
++/// The native JIT on the tier's machine: compiled after one pass or a few,
++/// with chaining, the TLB refill and native FP each off now and then. Its
++/// code runs the guest's integer words on this CPU, so the lockstep run
++/// compares the reference interpreter with the hardware. A separate random
++/// stream: the programs stay those of the plain native run.
++fn njitSetup(seed: u64) void {
++    var nr = Rng.init(seed ^ 0xbb67_ae85_84ca_a73b);
++    const random = nr.random();
++    const threshold = if (random.boolean()) 1 else 1 + random.uintLessThan(u32, 64);
++    var features_off: u32 = 0;
++    for ([_]u32{ 4, 8, 16 }) |bit| {
++        if (random.uintLessThan(u32, 4) == 0) features_off |= bit;
++    }
++    nj.reset();
++    nj.kw_njit_config(1 | features_off, threshold);
++}
+ 
++fn njitFinish() void {
++    njit_totals.compiles += nj.stats.compiles;
++    njit_totals.entries += nj.stats.entries;
++    njit_totals.handbacks += nj.stats.handbacks;
++    njit_totals.fills += nj.stats.fills;
++    njit_totals.native_ops += nj.stats.native_ops;
++    njit_totals.helper_ops += nj.stats.helper_ops;
++    nj.kw_njit_config(0, 0);
++    nj.reset();
++}
++
+ fn fuzzOne(gpa: std.mem.Allocator, seed: u64, max_insns: u64) !void {
+     var f = try fuzzSetup(gpa, seed);
+     defer for (&f.m) |*m| m.deinit();
+@@ -731,6 +793,8 @@
+         };
+         jit_tests.hook = .{ .cpu = T.cpu, .flush_every = 2 };
+     }
++    if (nj.enabled) njitSetup(seed);
++    defer if (nj.enabled) njitFinish();
+     defer if (jc.enabled) {
+         const st = &T.cpu.priv.jit;
+         jit_totals.compiles += st.compiles;
+@@ -851,4 +915,12 @@
+     if (jc.enabled) std.debug.print("a64 jit fuzz: {d} programs: {d} compiles ({d} regions grown), {d} entries, {d} hand-backs, {d} flushes during a compile\n", .{
+         n, jit_totals.compiles, jit_totals.grows, jit_totals.entries, jit_totals.handbacks, jit_totals.flushes,
+     });
++    if (nj.enabled) {
++        const totals = njit_totals;
++        std.debug.print("a64 njit fuzz: {d} programs: {d} compiles, {d} entries, {d} hand-backs, " ++
++            "{d} TLB refills, {d} native ops, {d} helper ops\n", .{
++            n,            totals.compiles,   totals.entries,    totals.handbacks,
++            totals.fills, totals.native_ops, totals.helper_ops,
++        });
++    }
+ }
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -159,6 +159,8 @@
+     /// JIT tier (-Dkwemu-jit): compile countdown / compiled slot (see
+     /// jitcore.zig); empty otherwise.
+     jx: jc.BlockState = .{},
++    /// Native JIT (src/a64/njit, kwemu_options.njit); empty otherwise.
++    nx: @import("../a64/njit/state.zig").BlockState = .{},
+ };
+ 
+ const Mark = extern struct { key: u64, mask: u64 };
+@@ -477,6 +479,22 @@
+         return host;
+     }
+ 
++    /// Native JIT (src/a64/njit): fill the data TLB for an access of `len`
++    /// bytes at `va` inside its page, as the per-access path would; true if
++    /// readFast / writeFast now map it.
++    pub fn njitFill(self: *Cpu, va: u64, len: u64, write: bool) bool {
++        std.debug.assert(len > 0);
++        const vpn = va >> page_shift;
++        if ((va +% (len - 1)) >> page_shift != vpn) return false;
++        const host_page = self.translate(va, if (write) .write else .read) catch return false;
++        const i: usize = @intCast(vpn & (dtlb_n - 1));
++        const entry = if (write) self.priv.tlb_w[i] else self.priv.tlb_r[i];
++        if (entry.tag != vpn) return false;
++        // The entry compiled code goes on to use maps va where translate does.
++        std.debug.assert((va & ~page_mask) +% entry.add == host_page);
++        return true;
++    }
++
+     /// Host address of `va` for a read (no straddle handling).
+     inline fn readHost(self: *Cpu, va: u64) core.Error!u64 {
+         const vpn = va >> page_shift;
+@@ -910,7 +928,6 @@
+         comptime std.debug.assert(@sizeOf(T) == @sizeOf(Slot) and @alignOf(T) <= @alignOf(Slot));
+         return @ptrCast(&self.priv.ops);
+     }
+-
+ };
+ 
+ comptime {
+--- a/src/libkwemu.zig
++++ b/src/libkwemu.zig
+@@ -10,6 +10,14 @@
+     a64.exportAbi();
+ }
+ 
++const std = @import("std");
++const options = @import("kwemu_options");
++
+ /// Safety checks are compiled out in release builds; anything that still
+ /// panics just traps (no formatting, no imports from the embedding kernel).
+-pub const panic = @import("std").debug.no_panic;
++/// A native host with libc may ask for messages and stack traces instead
++/// (kwemu_options.panic_messages), so a ReleaseSafe build says what failed.
++pub const panic = if (@hasDecl(options, "panic_messages") and options.panic_messages)
++    std.debug.FullPanic(std.debug.defaultPanic)
++else
++    std.debug.no_panic;
+--- /dev/null
++++ b/kwemu_options.zig
+@@ -0,0 +1,9 @@
++pub const a64_ref: bool = false;
++pub const a64_fuzz: u32 = 0;
++pub const a64_fuzz_seed: u64 = 0;
++pub const stats: bool = false;
++pub const jit: bool = false;
++pub const jit_threshold: u32 = 1 << 17;
++pub const jit_grow: u32 = 32768;
++pub const njit: bool = true;
++pub const panic_messages: bool = true;
+--- /dev/null
++++ b/test_options.zig
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! kwemu's options for the native unit tests with njit built in
++//! (test.sh); the same as kwemu_options.zig otherwise.
++
++pub const a64_ref: bool = false;
++pub const a64_fuzz: u32 = 0;
++pub const a64_fuzz_seed: u64 = 0;
++pub const stats: bool = false;
++pub const jit: bool = false;
++pub const jit_threshold: u32 = 1 << 17;
++pub const jit_grow: u32 = 32768;
++pub const njit: bool = true;

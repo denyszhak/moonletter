@@ -1,0 +1,3 @@
+[src]
+# Downloaded and generated trees are not ours to check.
+exclude = [".toolchain", "build", "kwemu", "node_modules"]
