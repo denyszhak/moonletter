@@ -66,17 +66,17 @@ Every run prints a JSON report on stderr with `consoleSha256` and
 
 ## Speed
 
-<p align="center"><img src="assets/benchmarks.svg" width="900" alt="Benchmark: compute slowdown against native, geomean of 7 workloads: moonletter 4.1x, QEMU TCG icount 13.8x, Renode 1.17.1 60.0x; 1 million getpid calls: moonletter 46 ms, QEMU 3,103 ms, Renode 7,208 ms; native macOS 14 ms"></p>
+<p align="center"><img src="assets/benchmarks.svg" width="900" alt="Benchmark: compute slowdown against native, geomean of 7 workloads: moonletter 4.1x, QEMU TCG fixed icount 10.7x, Renode 1.17.1 60.0x; 1 million getpid calls: moonletter 46 ms, QEMU 2,578 ms, Renode 7,208 ms; native macOS 14 ms"></p>
 
 Slowdown against the same program run natively on macOS. Apple M1 Pro,
 macOS 26.2, one guest CPU, December 2026.
 
-| Workload | moonletter | unkernel, deterministic JS host | QEMU TCG with icount | Renode 1.17.1 |
+| Workload | moonletter | unkernel, deterministic JS host | QEMU TCG, fixed icount shift | Renode 1.17.1 |
 |---|---|---|---|---|
-| **Compute, geomean of 7 workloads** | **4.1×** | 16.1× | 13.8× | 60× |
-| getpid, 1M calls | 3.3× | 6.4× | 222× | 515× |
-| pipe write and read, 200k round trips | 1.3× | 3.5× | 26× | 75× |
-| fork, exit and wait, 2000 processes | 0.04× | 0.06× | 2.8× | 5.6× |
+| **Compute, geomean of 7 workloads** | **4.1×** | 16.1× | 10.7× | 60× |
+| getpid, 1M calls | 3.3× | 6.4× | 172× | 515× |
+| pipe write and read, 200k round trips | 1.3× | 3.5× | 15× | 75× |
+| fork, exit and wait, 2000 processes | 0.04× | 0.06× | 1.5× | 5.6× |
 
 - The compute workloads come from a Go benchmark (`GOMAXPROCS=1`): sha256 of
   32 MB, gzip of 4 MB, JSON over 20k records, sorting 1M integers, a 1M-entry
@@ -84,19 +84,26 @@ macOS 26.2, one guest CPU, December 2026.
   on the host between the two console lines the guest prints around it. The
   float loop runs at 1.0× and sha256 at 1.3×. JSON and channels are the
   slowest, at 11×.
-- moonletter, QEMU and Renode are medians of 10 interleaved rounds, each
-  round running native, moonletter, QEMU and Renode once. moonletter's
-  compute geomean ranged from 3.6× to 4.5× across rounds.
+- moonletter and Renode are medians of 10 interleaved rounds, each round
+  running native, moonletter and Renode once. moonletter's compute geomean
+  ranged from 3.6× to 4.5× across rounds.
 - The unkernel column is the median of 7 runs earlier the same day, on the
   same machine with the same workloads.
 - QEMU and Renode booted Alpine's own 7.3.7 kernel with the same workload
-  binaries. QEMU ran TCG with `-icount shift=auto`. Its run times varied
-  widely, and its best runs reached 11× on compute. Renode used the fastest
-  deterministic configuration we found: a Cortex-A53 at 3000 MIPS, a 10 ms
-  quantum and idle time skipped.
+  binaries.
+- QEMU ran TCG with a fixed instruction count
+  (`-icount shift=0,sleep=off -seed 1`). Its column is the median of 3 runs
+  on a quiet machine, outside the interleaved rounds. With the emulated clock
+  also on virtual time (`-rtc base=…,clock=vm`), this configuration printed
+  identical output in 13 of 13 runs. QEMU's adaptive mode (`shift=auto`) and
+  plain TCG are not deterministic, and they are no faster: in 10 later
+  interleaved rounds they took 1.2× and 1.06× the fixed shift's time on
+  compute.
+- Renode used the fastest deterministic configuration we found: a
+  Cortex-A53 at 3000 MIPS, a 10 ms quantum and idle time skipped.
 - The fork row compares a Linux fork inside the guest with a native macOS
   fork, which is much slower.
-- Other work was running on the machine during all runs.
+- Other work was running on the machine during the interleaved rounds.
 
 These deterministic systems are not in the table.
 
