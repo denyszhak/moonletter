@@ -98,6 +98,16 @@ macOS 26.2, one guest CPU, December 2026.
   fork, which is much slower.
 - Other work was running on the machine during all runs.
 
+These deterministic systems are not in the table.
+
+| System | Why it isn't a like-for-like baseline |
+|---|---|
+| Meta's Hermit | x86-64 Linux only. It runs programs under ptrace and seccomp on the host's Linux kernel, with no guest kernel or block devices |
+| Antithesis | Commercial and closed source. Its deterministic hypervisor uses hardware virtualization, not software CPU emulation |
+| Intel Simics, Arm Fast Models | Proprietary, licensed commercial virtual platforms |
+| Bloodhound | A patched QEMU running TCG for x86-64 guests. On macOS its real-VM mode is experimental. The QEMU TCG column already covers this approach |
+| gem5 | A microarchitecture simulator for hardware research. Its detailed CPU models run orders of magnitude slower |
+
 ## Quick start
 
 Needs an Apple silicon Mac with `curl`, `tar`, `shasum`, `patch` and
